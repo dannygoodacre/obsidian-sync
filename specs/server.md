@@ -1,0 +1,150 @@
+# Obsidian Sync — Server spec
+
+Status: draft v0.2 (2026-12-18). Scope: the Go server in `server/`. Read [api.md](api.md) first: it is the contract this server implements, and its goal and non-goals apply here.
+
+## 1. Decisions
+
+| Decision | Reason |
+|---|---|
+| Go stdlib `net/http` (1.22+ routing patterns) | No framework needed for ~6 routes |
+| SQLite via `modernc.org/sqlite` (pure Go, no cgo) | One file, transactional, an index gives the change feed for free |
+| File content stored in SQLite, addressed by SHA-256 | Blob and metadata commit atomically; one file to back up; renames and duplicates cost nothing |
+| One global monotonic `seq` | Clients catch up with `seq > cursor`; no clock comparison |
+| Single DB connection (`SetMaxOpenConns(1)`) + DSN `_txlock=immediate` | Serialises writes, so `seq` commits in order (see I3) |
+| Optimistic concurrency with `If-Match` / `If-None-Match` and `412` | Standard HTTP; the ETag is the content hash |
+| Whole-file uploads, no diffs | Notes are KB-sized; diffs add failure modes |
+| No Temporal, no Postgres, no KV store | Every operation is a millisecond request; one user |
+
+## 2. Data model
+
+```sql
+PRAGMA journal_mode = WAL;
+PRAGMA foreign_keys = ON;
+PRAGMA busy_timeout = 5000;
+
+CREATE TABLE meta (
+  id  INTEGER PRIMARY KEY CHECK (id = 1),
+  seq INTEGER NOT NULL
+);
+INSERT INTO meta (id, seq) VALUES (1, 0);
+
+CREATE TABLE blobs (
+  hash    TEXT PRIMARY KEY,          -- lowercase hex sha256 of data
+  data    BLOB NOT NULL,
+  size    INTEGER NOT NULL,
+  touched INTEGER NOT NULL           -- unix seconds; last time a file row started or stopped pointing here
+);
+
+CREATE TABLE files (
+  path    TEXT PRIMARY KEY,          -- normalised vault-relative path (see api.md §3)
+  hash    TEXT REFERENCES blobs(hash), -- NULL = deleted (tombstone)
+  seq     INTEGER NOT NULL UNIQUE,
+  device  TEXT NOT NULL,             -- X-Device-Id of the last writer, for debugging
+  updated INTEGER NOT NULL           -- unix seconds, server clock, informational only
+);
+CREATE INDEX files_seq ON files(seq);
+CREATE INDEX files_path_nocase ON files(path COLLATE NOCASE);
+```
+
+Migrations: embed SQL files with `embed`, track the version in `PRAGMA user_version`. No migration library.
+
+## 3. Invariants
+
+Each one needs at least one test.
+
+Before changing any sync logic, ask: *what does a device that was offline see on its next `Changes` call?*
+
+- **I1.** Every write (create, update, delete) increments `meta.seq` by exactly 1 and stamps the affected row with the new value, in one transaction.
+- **I2.** `files.seq` values are unique, and the row's `seq` is the seq of its latest write.
+- **I3.** A transaction that takes seq `n` commits before any transaction that takes `n+1`. (Guaranteed by the single connection and `BEGIN IMMEDIATE`.)
+- **I4.** Each `files.hash` that is not NULL refers to an existing blob, and `sha256(blobs.data) == blobs.hash`.
+- **I5.** Deleting a file keeps its row as a tombstone (`hash = NULL`). Tombstones are never removed in the MVP.
+- **I6.** Writes are idempotent. A PUT whose body hash equals the current hash returns `200` with the current seq, whatever the preconditions, and does not increment seq. A DELETE of an existing tombstone returns `200` and does not increment seq. This lets clients retry safely after a lost response.
+- **I7.** No two live (not tombstoned) paths are equal case-insensitively. iOS filesystems are case-insensitive, so `Note.md` and `note.md` cannot coexist there. Known limit (MVP): the check uses SQLite `COLLATE NOCASE`, which folds ASCII only, so `Été.md` and `été.md` are not detected. Fix this if non-ASCII names collide in practice.
+- **I8.** A blob is deleted only if no `files` row references it and `touched` is older than the retention period.
+
+## 4. Write path
+
+**PUT** runs these steps in one `BEGIN IMMEDIATE` transaction:
+
+1. Hash the body.
+2. Read the current row.
+3. Apply I6. If it applies, stop and return `200`.
+4. Check the precondition, then I7. A request that fails both gets `412`.
+5. Insert the blob (`ON CONFLICT DO NOTHING`) and set `touched = now` on both the new blob and the replaced one.
+6. Increment `meta.seq`.
+7. Upsert the row.
+8. Commit.
+
+**DELETE** sets `touched = now` on the blob the row pointed to, so GC can remove it after the retention period.
+
+## 5. Background jobs
+
+- **Blob GC:** runs every 24h from a `time.Ticker` goroutine, and once at startup:
+  `DELETE FROM blobs WHERE touched < :cutoff AND hash NOT IN (SELECT hash FROM files WHERE hash IS NOT NULL)`
+  with `cutoff = now - SYNC_BLOB_RETENTION`. Log the number of deleted rows.
+- **Backups:** out of scope for the binary. Document in the README: `sqlite3 vault.db ".backup '/backups/vault-$(date +%F).db'"` from cron.
+
+## 6. Configuration (env vars)
+
+| Var | Default | Notes |
+|---|---|---|
+| `SYNC_ADDR` | `127.0.0.1:8080` | Listen address |
+| `SYNC_DB` | `./vault.db` | SQLite file path |
+| `SYNC_TOKEN` | none (required) | Refuse to start if empty or under 32 chars |
+| `SYNC_MAX_BYTES` | `52428800` (50 MiB) | Max upload size |
+| `SYNC_BLOB_RETENTION` | `720h` | `time.ParseDuration` format |
+
+## 7. Project layout
+
+Relative to `server/`:
+
+```
+cmd/syncd/main.go        config, wiring, graceful shutdown (SIGINT/SIGTERM)
+internal/store/          SQLite: migrations, Changes, GetBlob, Put, Delete, GC
+internal/api/            HTTP handlers, auth middleware, path normalisation
+internal/store/migrations/*.sql
+tickets/                 work items for the current milestone
+```
+
+Two packages. No interfaces unless a test needs one. Use `log/slog` for logging.
+
+## 8. Milestones
+
+Each milestone ends with every acceptance test for it passing.
+
+- [x] **M1: Store.** Schema, migrations, `Put`, `Delete`, `Changes`, `GetBlob`. Covers I1–I6 and I8.
+- [ ] **M2: API.** Routes, auth, path normalisation, error format. Covers I7 and all of api.md §4.
+- [ ] **M3: Operable.** Config, graceful shutdown, GC ticker, `/healthz`, and a README covering:
+  1. Generate a token: `openssl rand -hex 32`
+  2. Run: `SYNC_TOKEN=<token> ./syncd`
+  3. Expose on the tailnet: `tailscale serve --bg 8080` (check the syntax against `tailscale serve --help`)
+  4. Back up: the `sqlite3 .backup` cron line from §5
+- [ ] **M4: Push (post-MVP).** `GET /v1/ws` sends `{"seq": n}` after each commit.
+
+## 9. Acceptance tests
+
+Given / When / Then. Each becomes at least one Go test.
+
+1. **Create:** given an empty DB, when a client does PUT `a.md` with `If-None-Match: *`, then the response is `200` with seq 1, and `/changes?since=0` returns `a.md`.
+2. **Update:** given `a.md` at hash H1, when a client does PUT with `If-Match: "H1"` and new content, then the response is `200` with seq 2.
+3. **Conflict:** given `a.md` at H2, when a client does PUT with `If-Match: "H1"`, then the response is `412` with `current_hash: H2` and seq is unchanged.
+4. **Idempotent retry:** given `a.md` at H2, when a client does PUT with the H2 content and `If-Match: "H1"`, then the response is `200` and seq is unchanged.
+5. **Delete:** given `a.md` at H2, when a client does DELETE with `If-Match: "H2"`, then `/changes` returns `a.md` with `hash: null`.
+6. **Recreate:** given a tombstoned `a.md`, when a client does PUT with `If-None-Match: *`, then the response is `200`.
+7. **Case collision:** given `Note.md`, when a client does PUT `note.md` with `If-None-Match: *`, then the response is `409 case_collision`.
+8. **NFD path:** when a client does PUT with an NFD-encoded `café.md`, then the stored path is NFC, and a later PUT with the NFC form matches the same row.
+9. **Paging:** given 1200 writes, when a client pages `/changes` with `limit=500`, then it gets 500, 500 and 200 rows, with `more` true, true, false.
+10. **GC:**
+    - Given a blob that is unreferenced and was touched 31 days ago, when GC runs, then the blob is deleted.
+    - Given a blob that is unreferenced and was touched 1 day ago, when GC runs, then the blob is kept.
+11. **Auth:** when a client sends no token or a wrong token, then the response is `401`.
+12. **Bad path:** when a client does PUT `%2E%2E/x.md` (an encoded `..`) or `.obsidian/app.json`, then the response is `400 invalid_path`. (A literal `../x.md` never reaches the handler; see api.md §3.)
+
+## 10. Decisions log
+
+None open.
+
+- **Tombstone pruning: never** (2026-12-16). A tombstone is one small row, so 10,000 deletes is about 1 MB. Pruning would let a long-offline device miss deletes.
+- **`BEGIN IMMEDIATE`: set through the DSN** (2026-12-16). Every transaction starts with `_txlock=immediate` (verified in the modernc v1.64.0 source).
+- API-level decisions are in api.md §5.

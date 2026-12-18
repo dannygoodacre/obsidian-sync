@@ -1,0 +1,117 @@
+# Obsidian Sync — API contract
+
+Status: draft v0.2 (2026-12-18). This is the contract between the server ([server.md](server.md)) and the Obsidian plugin ([plugin.md](plugin.md)). A change here can break both sides, so treat every change as a possible breaking change and update both implementations together.
+
+## 1. Goal
+
+Sync one Obsidian vault between one user's devices (Linux desktop, iPhone, home server) through a single self-hosted Go binary and an Obsidian plugin. Replaces a CouchDB-based plugin that is clunky and unreliable.
+
+## 2. Non-goals (MVP)
+
+Do not build these. If a task seems to need one, stop and ask.
+
+- Multiple users or vaults
+- Automatic merging (conflicts are resolved by conflict copies on the client)
+- Real-time push (WebSocket is server milestone M4)
+- TLS termination. `tailscale serve` provides HTTPS on the tailnet and proxies to `127.0.0.1:8080`
+- Syncing `.obsidian/` settings
+- End-to-end encryption
+- Diffs on the wire or in storage
+- An admin UI
+
+## 3. Paths
+
+The server normalises each path, then validates it. If validation fails, it returns `400 invalid_path`.
+
+- Normalise to Unicode NFC (`golang.org/x/text/unicode/norm`). iOS can produce NFD filenames.
+- Paths are relative and use `/` as the separator.
+- A path must not:
+  - start with `/`
+  - contain an empty, `.` or `..` segment
+  - contain a backslash or NUL
+- No segment starts with `.` (this excludes `.obsidian/`, `.trash/` and `.git/`).
+- At most 1024 bytes.
+
+Literal `.` and `..` segments and empty segments (`a//b`) in the request URL are resolved by URL normalisation (RFC 3986 §5.2.4) before routing: clients resolve them before sending, and Go's `ServeMux` answers any that remain with a `307` redirect to the cleaned path. Percent-encoded forms (`%2E%2E`) are not resolved; they reach the handler and get `400 invalid_path`.
+
+## 4. HTTP API
+
+All routes are under `/v1`. Requests and responses use JSON unless the route carries file bytes.
+
+**Headers on every `/v1` request**
+- `Authorization: Bearer <SYNC_TOKEN>`, compared in constant time. If it's missing or wrong: `401`.
+- `X-Device-Id: <string>`, 1–64 bytes of printable ASCII with no spaces (`0x21`–`0x7E`). It's required on writes. If it's missing or invalid on a write: `400 bad_request`.
+
+**Error body** (every 4xx/5xx, including the router's own responses): `{"error": "<code>", "message": "<human text>"}`. Some errors add fields (`412` and `409` below). An unknown route is `404 not_found`; a wrong method on a known route is `405 method_not_allowed`.
+
+**Validation order.** When a request has several problems, the first check that fails decides the response: auth (`401`), path (`400 invalid_path`), device ID (`400 bad_request`), precondition headers (`428` or `400`), body size (`413`), then the write itself (`412`, then `409`).
+
+### GET /v1/changes?since={seq}&limit={n}
+
+Returns rows with `seq > since`, in ascending seq order. `limit` defaults to 500 and can be at most 1000. Tombstones are included.
+
+```json
+{
+  "changes": [
+    {"path": "ideas.md", "hash": "9c2...", "seq": 44},
+    {"path": "todo.md",  "hash": null,     "seq": 45}
+  ],
+  "next": 45,
+  "more": false
+}
+```
+
+`next` is the seq of the last change returned, or `since` if there were none. The client saves `next` only after applying every change.
+
+### GET /v1/blobs/{hash}
+
+- **`200`:** the raw bytes, with `ETag: "<hash>"` and `Cache-Control: private, max-age=31536000, immutable`.
+- **`404 not_found`:** the blob was pruned or never existed. A malformed hash also gets `404`, since no blob can have it.
+
+### PUT /v1/files/{path...}
+
+The body is the raw file bytes, up to `SYNC_MAX_BYTES`. An empty body is valid (an empty file). Exactly one precondition header is required (both together is a `400`):
+
+- `If-Match: "<base hash>"`: update. Succeeds if the current live hash equals the base. The value must be exactly one double-quoted hash; anything else (unquoted, weak `W/"…"`, `*`, or a list) is `400 bad_request`.
+- `If-None-Match: *`: create. Succeeds if there is no row, or the row is a tombstone. Any value other than `*` is `400 bad_request`.
+
+| Result | Status | Body |
+|---|---|---|
+| Written | `200` | `{"path", "hash", "seq"}` + `ETag` |
+| Same content already there (idempotent retry) | `200` | same as above, seq unchanged |
+| Precondition failed | `412` | `{"error":"conflict","message":<text>,"current_hash":<hash or null>,"seq":<n>}` |
+| No precondition header | `428` | `precondition_required` |
+| Both `If-Match` and `If-None-Match`, or a malformed value | `400` | `bad_request` |
+| Case collision | `409` | `case_collision`, plus `"existing_path"` |
+| Too large | `413` | `too_large` |
+| Bad path | `400` | `invalid_path` |
+
+A request that fails both the precondition and the case-collision check gets `412`.
+
+**Idempotent retry:** a PUT whose body hash equals the current hash returns `200` with the current seq, whatever the preconditions, so clients can retry safely after a lost response (server I6).
+
+**Case collision:** no two live paths may be equal case-insensitively, because iOS filesystems are case-insensitive (server I7, including its known limit).
+
+### DELETE /v1/files/{path...}
+
+`If-Match: "<base hash>"` is required, in the same format as for PUT. Missing: `428 precondition_required`. Malformed, or `If-None-Match` sent: `400 bad_request`.
+
+- **`200`:** returns `{"path", "seq"}`. This includes deleting an existing tombstone, which does not increment seq (server I6).
+- **`412 conflict`:** the base doesn't match. Same body as for PUT.
+- **`404 not_found`:** the path never existed.
+
+### GET /healthz
+
+No auth. Returns `200 ok` if the DB answers `SELECT 1`.
+
+### Renames
+
+There is no rename endpoint. The client does `PUT` on the new path (`If-None-Match: *`), then `DELETE` on the old path. Because content is stored by hash, the PUT stores no new blob. These two steps are not atomic. That's acceptable for the MVP: the worst case is a duplicate file the user deletes.
+
+A case-only rename (`Note.md` to `note.md`) reverses the order: `DELETE` the old path first, then `PUT` the new one, because the PUT would otherwise hit `409 case_collision`. Other devices briefly see a delete, then a create.
+
+## 5. Decisions
+
+- **Tombstones on first sync (`since=0`): included** (2026-12-16). It keeps one code path. When a newly linked device has a local file whose path is tombstoned on the server, the plugin can see the file was deleted elsewhere and ask the user, instead of silently bringing it back.
+- **HTTPS** (2026-12-16): `tailscale serve` gives HTTPS with a real certificate at `https://<host>.<tailnet>.ts.net`, so iOS's HTTPS requirement for non-local hosts is met.
+- **M2 API details** (2026-12-18): malformed headers, validation order, device ID format, router errors and case-only renames are written into §3 and §4.
