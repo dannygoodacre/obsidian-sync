@@ -103,7 +103,7 @@ func mustPut(t *testing.T, s *Store, path, content string, pre Precondition) Put
 	return res
 }
 
-func TestPut_Create(t *testing.T) {
+func TestPut_Create(t *testing.T) { // AT1, I1
 	s := newTestStore(t)
 
 	res := mustPut(t, s, "a.md", "v1", Precondition{MustNotExist: true})
@@ -121,7 +121,7 @@ func TestPut_Create(t *testing.T) {
 	}
 }
 
-func TestPut_Update(t *testing.T) {
+func TestPut_Update(t *testing.T) { // AT2, I1
 	s := newTestStore(t)
 	mustPut(t, s, "a.md", "v1", Precondition{MustNotExist: true})
 
@@ -132,7 +132,7 @@ func TestPut_Update(t *testing.T) {
 	}
 }
 
-func TestPut_Conflict(t *testing.T) {
+func TestPut_Conflict(t *testing.T) { // AT3
 	v1, v2 := hashOf("v1"), hashOf("v2")
 
 	tests := []struct {
@@ -173,7 +173,7 @@ func TestPut_Conflict(t *testing.T) {
 	}
 }
 
-func TestPut_IdempotentRetry(t *testing.T) {
+func TestPut_IdempotentRetry(t *testing.T) { // AT4, I6
 	s := newTestStore(t)
 	mustPut(t, s, "a.md", "v1", Precondition{MustNotExist: true})
 	first := mustPut(t, s, "a.md", "v2", Precondition{BaseHash: hashOf("v1")})
@@ -189,7 +189,7 @@ func TestPut_IdempotentRetry(t *testing.T) {
 	}
 }
 
-func TestPut_IdempotentRetry_Create(t *testing.T) {
+func TestPut_IdempotentRetry_Create(t *testing.T) { // I6
 	s := newTestStore(t)
 	first := mustPut(t, s, "a.md", "v1", Precondition{MustNotExist: true})
 
@@ -203,7 +203,7 @@ func TestPut_IdempotentRetry_Create(t *testing.T) {
 	}
 }
 
-func TestDelete_Tombstone(t *testing.T) {
+func TestDelete_Tombstone(t *testing.T) { // AT5, I5
 	s := newTestStore(t)
 	mustPut(t, s, "a.md", "v1", Precondition{MustNotExist: true})
 
@@ -224,7 +224,7 @@ func TestDelete_Tombstone(t *testing.T) {
 	}
 }
 
-func TestDelete_Twice(t *testing.T) {
+func TestDelete_Twice(t *testing.T) { // I6
 	s := newTestStore(t)
 	mustPut(t, s, "a.md", "v1", Precondition{MustNotExist: true})
 	first, err := s.Delete(context.Background(), "a.md", "test", hashOf("v1"))
@@ -272,7 +272,7 @@ func TestDelete_NotFound(t *testing.T) {
 	}
 }
 
-func TestPut_RecreateAfterDelete(t *testing.T) {
+func TestPut_RecreateAfterDelete(t *testing.T) { // AT6
 	s := newTestStore(t)
 	mustPut(t, s, "a.md", "v1", Precondition{MustNotExist: true})
 	if _, err := s.Delete(context.Background(), "a.md", "test", hashOf("v1")); err != nil {
@@ -286,7 +286,7 @@ func TestPut_RecreateAfterDelete(t *testing.T) {
 	}
 }
 
-func TestChanges_Paging(t *testing.T) {
+func TestChanges_Paging(t *testing.T) { // AT9
 	s := newTestStore(t)
 	ctx := context.Background()
 	for i := range 1200 {
@@ -326,7 +326,7 @@ func TestChanges_InvalidLimit(t *testing.T) {
 	}
 }
 
-func TestChanges_EditedFileAppearsOnce(t *testing.T) {
+func TestChanges_EditedFileAppearsOnce(t *testing.T) { // I2
 	s := newTestStore(t)
 	mustPut(t, s, "a.md", "v1", Precondition{MustNotExist: true})
 	mustPut(t, s, "a.md", "v2", Precondition{BaseHash: hashOf("v1")})
@@ -358,7 +358,7 @@ func TestGetBlob(t *testing.T) {
 	}
 }
 
-func TestGC(t *testing.T) {
+func TestGC(t *testing.T) { // AT10, I8
 	s := newTestStore(t)
 	ctx := context.Background()
 	mustPut(t, s, "a.md", "old", Precondition{MustNotExist: true})
@@ -392,7 +392,7 @@ func TestGC(t *testing.T) {
 	}
 }
 
-func TestInvariant_BlobHashMatchesData(t *testing.T) {
+func TestInvariant_BlobHashMatchesData(t *testing.T) { // I4
 	s := newTestStore(t)
 	mustPut(t, s, "a.md", "v1", Precondition{MustNotExist: true})
 	mustPut(t, s, "a.md", "v2", Precondition{BaseHash: hashOf("v1")})

@@ -25,7 +25,7 @@ The specs are the source of truth. If code and spec disagree, stop and ask which
 - API tests use `httptest.NewServer` against a real store.
 - Add a dependency only if it's listed in server.md §1 or api.md §3. To add any other, ask first.
 - Don't change a server.md §3 invariant or an api.md contract without updating the spec in the same change. An api.md change can break the plugin too, so call it out in the PR.
-- Comments explain why, not how. No spec section numbers or invariant IDs in code comments.
+- Comments explain why, not how. Reference spec rules by their stable ID (`I6`, `AT7`) at the code that enforces them and in the tests that check them, alongside the reason rather than instead of it. Never reference a spec section number (`§4`): sections are renumbered when the spec is reorganised.
 - A shortcut with a known limit gets a comment: `shortcut: <the limit>, <when to upgrade>`.
 
 ## Git

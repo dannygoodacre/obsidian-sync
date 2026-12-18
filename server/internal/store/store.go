@@ -75,6 +75,7 @@ func Open(ctx context.Context, path string) (*Store, error) {
 		return nil, fmt.Errorf("open %s: %w", path, err)
 	}
 
+	// One connection serialises writes, so each seq commits before the next one is taken (I3).
 	db.SetMaxOpenConns(1)
 
 	if err = db.PingContext(ctx); err != nil {
@@ -176,7 +177,7 @@ func (s *Store) Put(ctx context.Context, path, device string, data []byte, pre P
 	}
 
 	// Same content already stored: most likely a retry after a lost response,
-	// so succeed whatever the precondition says.
+	// so succeed whatever the precondition says (I6).
 	if currentHash != nil && *currentHash == newHash {
 		return PutResult{Path: path, Hash: newHash, Seq: currentSeq, Unchanged: true}, nil
 	}
@@ -187,7 +188,7 @@ func (s *Store) Put(ctx context.Context, path, device string, data []byte, pre P
 		return PutResult{}, &ConflictError{CurrentHash: currentHash, Seq: currentSeq}
 	}
 
-	// Case-insensitive filesystems (iOS) can't hold two paths that differ only by case.
+	// Case-insensitive filesystems (iOS) can't hold two paths that differ only by case (I7).
 	// shortcut: COLLATE NOCASE folds ASCII only (Été.md vs été.md is not caught); fold in Go if non-ASCII names collide.
 	var existingPath string
 	err = tx.QueryRowContext(ctx,
@@ -206,13 +207,14 @@ func (s *Store) Put(ctx context.Context, path, device string, data []byte, pre P
 		return PutResult{}, fmt.Errorf("put %s: insert blob: %w", path, err)
 	}
 
-	// This row no longer references the old blob, so its retention period starts now.
+	// This row no longer references the old blob, so its retention period starts now (I8).
 	if currentHash != nil {
 		if _, err = tx.ExecContext(ctx, "UPDATE blobs SET touched = ? WHERE hash = ?", now, *currentHash); err != nil {
 			return PutResult{}, fmt.Errorf("put %s: touch old blob: %w", path, err)
 		}
 	}
 
+	// Taken inside the write's transaction, so the seq and the row change commit together (I1).
 	var seq int64
 	if err = tx.QueryRowContext(ctx, "UPDATE meta SET seq = seq + 1 WHERE id = 1 RETURNING seq").Scan(&seq); err != nil {
 		return PutResult{}, fmt.Errorf("put %s: next seq: %w", path, err)
@@ -255,7 +257,7 @@ func (s *Store) Delete(ctx context.Context, path, device, baseHash string) (int6
 	}
 
 	// Already deleted: most likely a retry after a lost response, so succeed
-	// without a new seq.
+	// without a new seq (I6).
 	if currentHash == nil {
 		return currentSeq, nil
 	}
@@ -267,17 +269,18 @@ func (s *Store) Delete(ctx context.Context, path, device, baseHash string) (int6
 	now := time.Now().Unix()
 
 	// Keep the blob for now: a future merge may need it as a base. Its retention
-	// period starts now, after which GC removes it.
+	// period starts now, after which GC removes it (I8).
 	if _, err := tx.ExecContext(ctx, "UPDATE blobs SET touched = ? WHERE hash = ?", now, *currentHash); err != nil {
 		return 0, fmt.Errorf("delete %s: touch old blob: %w", path, err)
 	}
 
+	// Taken inside the delete's transaction, so the seq and the tombstone commit together (I1).
 	var seq int64
 	if err := tx.QueryRowContext(ctx, "UPDATE meta SET seq = seq + 1 WHERE id = 1 RETURNING seq").Scan(&seq); err != nil {
 		return 0, fmt.Errorf("delete %s: next seq: %w", path, err)
 	}
 
-	// Keep the row as a tombstone so other devices learn of the delete.
+	// Keep the row as a tombstone so other devices learn of the delete (I5).
 	if _, err := tx.ExecContext(ctx,
 		"UPDATE files SET hash = NULL, seq = ?, device = ?, updated = ? WHERE path = ?",
 		seq, device, now, path); err != nil {
@@ -351,7 +354,7 @@ func (s *Store) GetBlob(ctx context.Context, hash string) ([]byte, error) {
 	return content, nil
 }
 
-// GC deletes unreferenced blobs touched before cutoff. Returns rows deleted.
+// GC deletes unreferenced blobs touched before cutoff (I8). Returns rows deleted.
 func (s *Store) GC(ctx context.Context, cutoff time.Time) (int64, error) {
 	res, err := s.db.ExecContext(ctx,
 		`DELETE FROM blobs
