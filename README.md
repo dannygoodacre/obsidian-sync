@@ -17,7 +17,7 @@ In development, not yet usable.
 
 ```
 specs/      the specs: api.md (shared contract), server.md, plugin.md
-server/     Go server (module root), with tickets/ for the current milestone
+server/     Go server (module root)
 CLAUDE.md   instructions for coding agents working in this repo
 ```
 
@@ -37,7 +37,7 @@ CI runs `gofmt`, `go vet` and `go test -race` on every pull request.
 This project is a deliberate exercise in spec-driven development with a coding agent (Claude Code).
 
 1. **Spec first.** Behaviour is defined in `specs/` before code is written: data model, invariants, HTTP contract and Given/When/Then acceptance tests. The API contract lives apart from the component specs, because both the server and the plugin depend on it.
-2. **Tickets from the spec.** Each milestone is broken into tickets that quote the spec sections they implement. Anything the spec doesn't answer is raised as a question for the human, not guessed by the agent, and the answer is written back into the spec.
+2. **Tickets from the spec.** Each milestone is broken into GitHub issues that quote the spec sections they implement. Anything the spec doesn't answer is raised as a question for the human, not guessed by the agent, and the answer is written back into the spec.
 3. **The human decides, the agent builds.** The agent writes code, tests, CI and docs. Every open question about behaviour goes to the human, and the agent doesn't guess. Reviews are done by running the code in a scratch copy rather than by reading it. M1 (the store) was written by hand. From M2 on, the agent writes the code.
 4. **Verification as the gate.** Every invariant and acceptance test maps to at least one Go test against a real SQLite database, and CI must pass before merge.
 5. **Small, conventional PRs.** One concern per PR, conventional commit titles, and release-please for versioning.

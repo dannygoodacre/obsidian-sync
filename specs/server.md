@@ -104,7 +104,6 @@ cmd/syncd/main.go        config, wiring, graceful shutdown (SIGINT/SIGTERM)
 internal/store/          SQLite: migrations, Changes, GetBlob, Put, Delete, GC
 internal/api/            HTTP handlers, auth middleware, path normalisation
 internal/store/migrations/*.sql
-tickets/                 work items for the current milestone
 ```
 
 Two packages. No interfaces unless a test needs one. Use `log/slog` for logging.

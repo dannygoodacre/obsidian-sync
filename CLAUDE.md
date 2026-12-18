@@ -6,7 +6,7 @@ Instructions for coding agents working in this repo. Humans can read it too: it'
 
 1. [specs/api.md](specs/api.md): the contract between the server and the plugin, plus the project's goal and non-goals.
 2. The spec for the component you're working on: [specs/server.md](specs/server.md) or [specs/plugin.md](specs/plugin.md).
-3. The ticket you're working on, in `server/tickets/`.
+3. The GitHub issue you're working on.
 
 The specs are the source of truth. If code and spec disagree, stop and ask which one is wrong.
 
