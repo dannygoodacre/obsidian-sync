@@ -39,10 +39,10 @@ Literal `.` and `..` segments and empty segments (`a//b`) in the request URL are
 All routes are under `/v1`. Requests and responses use JSON unless the route carries file bytes.
 
 **Headers on every `/v1` request**
-- `Authorization: Bearer <SYNC_TOKEN>`, compared in constant time. If it's missing or wrong: `401`.
+- `Authorization: Bearer <SYNC_TOKEN>`, compared in constant time. If it's missing or wrong: `401 unauthorized`.
 - `X-Device-Id: <string>`, 1–64 bytes of printable ASCII with no spaces (`0x21`–`0x7E`). It's required on writes. If it's missing or invalid on a write: `400 bad_request`.
 
-**Error body** (every 4xx/5xx, including the router's own responses): `{"error": "<code>", "message": "<human text>"}`. Some errors add fields (`412` and `409` below). An unknown route is `404 not_found`; a wrong method on a known route is `405 method_not_allowed`.
+**Error body** (every 4xx/5xx, including the router's own responses): `{"error": "<code>", "message": "<human text>"}`. Some errors add fields (`412` and `409` below). An unknown route is `404 not_found`; a wrong method on a known route is `405 method_not_allowed`. An unexpected server error is `500 internal`, with the details logged rather than returned.
 
 **Validation order.** When a request has several problems, the first check that fails decides the response: auth (`401`), path (`400 invalid_path`), device ID (`400 bad_request`), precondition headers (`428` or `400`), body size (`413`), then the write itself (`412`, then `409`).
 
@@ -102,7 +102,7 @@ A request that fails both the precondition and the case-collision check gets `41
 
 ### GET /healthz
 
-No auth. Returns `200 ok` if the DB answers `SELECT 1`.
+No auth. Returns `200` with the plain-text body `ok` if the DB answers. If it doesn't: `503 unavailable` (JSON error body). The response is never cached (`Cache-Control: no-store`).
 
 ### Renames
 

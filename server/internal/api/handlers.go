@@ -1,0 +1,106 @@
+package api
+
+import (
+	"errors"
+	"log/slog"
+	"net/http"
+	"strconv"
+
+	"obsidian-sync/internal/store"
+)
+
+// GET /healthz -> 200 "ok", or 503 if the store's Ping fails.
+func (s *Server) handleHealthz(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+
+	if err := s.store.Ping(r.Context()); err != nil {
+		slog.Error("healthz: ping failed", "err", err)
+
+		writeError(w, http.StatusServiceUnavailable, "unavailable", "database not responding")
+
+		return
+	}
+
+	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+
+	w.WriteHeader(http.StatusOK)
+
+	if r.Method != http.MethodHead {
+		_, _ = w.Write([]byte("ok"))
+	}
+}
+
+// GET /v1/changes?since={seq}&limit={n}
+func (s *Server) handleChanges(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+
+	var since int64
+	if v := q.Get("since"); v != "" {
+		n, err := strconv.ParseInt(v, 10, 64)
+		if err != nil || n < 0 {
+			writeError(w, http.StatusBadRequest, "bad_request", "since must be a non-negative integer")
+			return
+		}
+		since = n
+	}
+
+	limit := 500
+	if v := q.Get("limit"); v != "" {
+		n, err := strconv.Atoi(v)
+		if err != nil || n < 1 || n > 1000 {
+			writeError(w, http.StatusBadRequest, "bad_request", "limit must be an integer from 1 to 1000")
+			return
+		}
+		limit = n
+	}
+
+	changes, next, more, err := s.store.Changes(r.Context(), since, limit)
+	if err != nil {
+		slog.Error("changes", "since", since, "limit", limit, "err", err)
+		writeError(w, http.StatusInternalServerError, "internal", "internal error")
+		return
+	}
+
+	changesJSON := make([]changeJSON, 0, len(changes))
+	for _, c := range changes {
+		changesJSON = append(changesJSON, changeJSON{Path: c.Path, Hash: c.Hash, Seq: c.Seq})
+	}
+
+	writeJSON(w, http.StatusOK, changesBody{Changes: changesJSON, Next: next, More: more})
+}
+
+// GET /v1/blobs/{hash}
+func (s *Server) handleGetBlob(w http.ResponseWriter, r *http.Request) {
+	hash := r.PathValue("hash")
+
+	data, err := s.store.GetBlob(r.Context(), hash)
+	if errors.Is(err, store.ErrNotFound) {
+		writeError(w, http.StatusNotFound, "not_found", "not found")
+		return
+	}
+	if err != nil {
+		slog.Error("getBlob", "hash", hash, "err", err)
+		writeError(w, http.StatusInternalServerError, "internal", "internal error")
+		return
+	}
+
+	w.Header().Set("ETag", `"`+hash+`"`)
+	w.Header().Set("Cache-Control", "private, max-age=31536000, immutable")
+	w.Header().Set("Content-Type", "application/octet-stream")
+
+	if _, err = w.Write(data); err != nil {
+		slog.Error("write blob", "hash", hash, "err", err)
+	}
+}
+
+// PUT /v1/files/{path...}
+func (s *Server) handlePut(w http.ResponseWriter, r *http.Request) {
+	// TODO(#9): implement.
+	notImplemented(w)
+}
+
+// DELETE /v1/files/{path...}
+func (s *Server) handleDelete(w http.ResponseWriter, r *http.Request) {
+	// TODO(#10): implement.
+	notImplemented(w)
+}
