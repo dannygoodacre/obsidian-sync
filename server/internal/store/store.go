@@ -21,7 +21,7 @@ var migrations embed.FS
 
 var ErrNotFound = errors.New("not found")
 
-// ConflictError is returned when a precondition fails (HTTP 412).
+// ConflictError is returned when a precondition fails.
 type ConflictError struct {
 	CurrentHash *string // nil = no row, or a tombstone
 	Seq         int64
@@ -29,7 +29,7 @@ type ConflictError struct {
 
 func (e *ConflictError) Error() string { return "conflict" }
 
-// CaseCollisionError is returned when another live path differs only by case (I7, HTTP 409).
+// CaseCollisionError is returned when another live path differs only by case.
 type CaseCollisionError struct {
 	ExistingPath string
 }
@@ -38,8 +38,8 @@ func (e *CaseCollisionError) Error() string { return "case collision with " + e.
 
 // Precondition contains exactly one of BaseHash or MustNotExist.
 type Precondition struct {
-	BaseHash     string // If-Match: current live hash must equal this
-	MustNotExist bool   // If-None-Match: *: no row, or a tombstone
+	BaseHash     string // the current live hash must equal this
+	MustNotExist bool   // the path must have no row, or only a tombstone
 }
 
 // Change is one row of the change feed. Hash is nil for a tombstone.
@@ -54,7 +54,7 @@ type PutResult struct {
 	Path      string
 	Hash      string
 	Seq       int64
-	Unchanged bool // true when I6 applied: same content, seq not incremented
+	Unchanged bool // the content was already stored, so seq was not incremented
 }
 
 type Store struct {
@@ -153,25 +153,19 @@ func (s *Store) applyMigration(ctx context.Context, n int, name string) error {
 	return tx.Commit()
 }
 
-// Put writes data at path if pre holds (SPEC.md §7 PUT, write steps 1-8).
-// Returns *ConflictError when the precondition fails.
+// Put writes data at path if pre holds.
+// Returns *ConflictError when the precondition fails, and *CaseCollisionError
+// when another live path differs only by case.
 func (s *Store) Put(ctx context.Context, path, device string, data []byte, pre Precondition) (PutResult, error) {
-	// Hash content
 	sum := sha256.Sum256(data)
 	newHash := hex.EncodeToString(sum[:])
 
-	// Begin transaction
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return PutResult{}, fmt.Errorf("put %s: %w", path, err)
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	// No row: currentHash is nil and currentSeq is 0
-	// Tombstone: row exists with hash is NULL, so currentHash is nil
-	// Live: currentHash is set
-
-	// Read current row
 	var (
 		currentHash *string
 		currentSeq  int64
@@ -181,19 +175,20 @@ func (s *Store) Put(ctx context.Context, path, device string, data []byte, pre P
 		return PutResult{}, fmt.Errorf("put %s: read current: %w", path, err)
 	}
 
-	// Idempotent retry check
+	// Same content already stored: most likely a retry after a lost response,
+	// so succeed whatever the precondition says.
 	if currentHash != nil && *currentHash == newHash {
 		return PutResult{Path: path, Hash: newHash, Seq: currentSeq, Unchanged: true}, nil
 	}
 
-	// Precondition check
 	canCreate := pre.MustNotExist && currentHash == nil
 	canUpdate := pre.BaseHash != "" && currentHash != nil && *currentHash == pre.BaseHash
 	if !canCreate && !canUpdate {
 		return PutResult{}, &ConflictError{CurrentHash: currentHash, Seq: currentSeq}
 	}
 
-	// Case-collision check
+	// Case-insensitive filesystems (iOS) can't hold two paths that differ only by case.
+	// shortcut: COLLATE NOCASE folds ASCII only (Été.md vs été.md is not caught); fold in Go if non-ASCII names collide.
 	var existingPath string
 	err = tx.QueryRowContext(ctx,
 		`SELECT path FROM files WHERE path = ? COLLATE NOCASE AND path != ? AND hash IS NOT NULL LIMIT 1`,
@@ -207,25 +202,22 @@ func (s *Store) Put(ctx context.Context, path, device string, data []byte, pre P
 
 	now := time.Now().Unix()
 
-	// Upsert blob
 	if _, err = tx.ExecContext(ctx, `INSERT INTO blobs (hash, data, size, touched) VALUES (?, ?, ?, ?) ON CONFLICT (hash) DO UPDATE SET touched = excluded.touched`, newHash, data, len(data), now); err != nil {
 		return PutResult{}, fmt.Errorf("put %s: insert blob: %w", path, err)
 	}
 
-	// Start GC clock on old blob
+	// This row no longer references the old blob, so its retention period starts now.
 	if currentHash != nil {
 		if _, err = tx.ExecContext(ctx, "UPDATE blobs SET touched = ? WHERE hash = ?", now, *currentHash); err != nil {
 			return PutResult{}, fmt.Errorf("put %s: touch old blob: %w", path, err)
 		}
 	}
 
-	// Allocate seq
 	var seq int64
 	if err = tx.QueryRowContext(ctx, "UPDATE meta SET seq = seq + 1 WHERE id = 1 RETURNING seq").Scan(&seq); err != nil {
 		return PutResult{}, fmt.Errorf("put %s: next seq: %w", path, err)
 	}
 
-	// Upsert file row
 	if _, err = tx.ExecContext(ctx,
 		`INSERT INTO files (path, hash, seq, device, updated) VALUES (?, ?, ?, ?, ?)
 		 ON CONFLICT (path) DO UPDATE SET
@@ -234,7 +226,6 @@ func (s *Store) Put(ctx context.Context, path, device string, data []byte, pre P
 		return PutResult{}, fmt.Errorf("put %s: upsert file: %w", path, err)
 	}
 
-	// Commit
 	if err = tx.Commit(); err != nil {
 		return PutResult{}, fmt.Errorf("put %s: commit: %w", path, err)
 	}
@@ -245,14 +236,12 @@ func (s *Store) Put(ctx context.Context, path, device string, data []byte, pre P
 // Delete tombstones path if baseHash matches. Returns the row's seq.
 // Errors: ErrNotFound (never existed), *ConflictError (base mismatch).
 func (s *Store) Delete(ctx context.Context, path, device, baseHash string) (int64, error) {
-	// Begin transaction
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return 0, fmt.Errorf("delete %s: %w", path, err)
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	// Read current row
 	var (
 		currentHash *string
 		currentSeq  int64
@@ -265,39 +254,36 @@ func (s *Store) Delete(ctx context.Context, path, device, baseHash string) (int6
 		return 0, fmt.Errorf("delete %s: read current: %w", path, err)
 	}
 
-	// Idempotent retry check
+	// Already deleted: most likely a retry after a lost response, so succeed
+	// without a new seq.
 	if currentHash == nil {
 		return currentSeq, nil
 	}
 
-	// Precondition check
 	if *currentHash != baseHash {
 		return 0, &ConflictError{CurrentHash: currentHash, Seq: currentSeq}
 	}
 
 	now := time.Now().Unix()
 
-	// Start GC clock on old blob
-	// Keep the blob: a v2 merge may need it as a base. Start its GC clock (I8).
+	// Keep the blob for now: a future merge may need it as a base. Its retention
+	// period starts now, after which GC removes it.
 	if _, err := tx.ExecContext(ctx, "UPDATE blobs SET touched = ? WHERE hash = ?", now, *currentHash); err != nil {
 		return 0, fmt.Errorf("delete %s: touch old blob: %w", path, err)
 	}
 
-	// Allocate seq
 	var seq int64
 	if err := tx.QueryRowContext(ctx, "UPDATE meta SET seq = seq + 1 WHERE id = 1 RETURNING seq").Scan(&seq); err != nil {
 		return 0, fmt.Errorf("delete %s: next seq: %w", path, err)
 	}
 
-	// Tombstone file row
-	// Keep the row as a tombstone so other devices learn of the delete (I5).
+	// Keep the row as a tombstone so other devices learn of the delete.
 	if _, err := tx.ExecContext(ctx,
 		"UPDATE files SET hash = NULL, seq = ?, device = ?, updated = ? WHERE path = ?",
 		seq, device, now, path); err != nil {
 		return 0, fmt.Errorf("delete %s: tombstone: %w", path, err)
 	}
 
-	// Commit
 	if err := tx.Commit(); err != nil {
 		return 0, fmt.Errorf("delete %s: commit: %w", path, err)
 	}
@@ -312,6 +298,7 @@ func (s *Store) Changes(ctx context.Context, since int64, limit int) (changes []
 		return nil, 0, false, fmt.Errorf("changes: limit must be positive, got %d", limit)
 	}
 
+	// Fetch one extra row to learn whether more remain, without a second query.
 	rows, err := s.db.QueryContext(ctx, "SELECT path, hash, seq FROM files WHERE seq > ? ORDER BY seq LIMIT ?", since, limit+1)
 	if err != nil {
 		return nil, since, false, fmt.Errorf("changes since %d: %w", since, err)
@@ -344,7 +331,7 @@ func (s *Store) Changes(ctx context.Context, since int64, limit int) (changes []
 	return changes, next, more, nil
 }
 
-// Ping checks the database answers (used by GET /healthz).
+// Ping checks the database answers.
 func (s *Store) Ping(ctx context.Context) error {
 	return s.db.PingContext(ctx)
 }
@@ -364,7 +351,7 @@ func (s *Store) GetBlob(ctx context.Context, hash string) ([]byte, error) {
 	return content, nil
 }
 
-// GC deletes unreferenced blobs touched before cutoff (I8). Returns rows deleted.
+// GC deletes unreferenced blobs touched before cutoff. Returns rows deleted.
 func (s *Store) GC(ctx context.Context, cutoff time.Time) (int64, error) {
 	res, err := s.db.ExecContext(ctx,
 		`DELETE FROM blobs

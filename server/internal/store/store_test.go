@@ -12,7 +12,8 @@ import (
 	"time"
 )
 
-// newTestStore opens a fresh database in a temp dir (SPEC.md §11: real SQLite, no mocks).
+// newTestStore opens a fresh database in a temp dir. Tests use real SQLite
+// rather than mocks, so they exercise the actual SQL and transactions.
 func newTestStore(t *testing.T) *Store {
 	t.Helper()
 
@@ -23,6 +24,7 @@ func newTestStore(t *testing.T) *Store {
 
 	t.Cleanup(func() { _ = store.Close() })
 
+	// Reverse unordered results so a query that relies on row order without ORDER BY fails.
 	_, err = store.db.Exec("PRAGMA reverse_unordered_selects = ON")
 	if err != nil {
 		t.Fatalf("enable reverse_unordered_selects: %v", err)
@@ -30,8 +32,6 @@ func newTestStore(t *testing.T) *Store {
 
 	return store
 }
-
-// Acceptance tests from SPEC.md §13 that belong to M1.
 
 func TestOpen_PragmasApplied(t *testing.T) {
 	store := newTestStore(t)
@@ -141,7 +141,7 @@ func TestPut_Conflict(t *testing.T) {
 		pre      Precondition
 		wantHash *string
 	}{
-		{"stale base (§13.3)", []string{"v1", "v2"}, Precondition{BaseHash: v1}, &v2},
+		{"stale base", []string{"v1", "v2"}, Precondition{BaseHash: v1}, &v2},
 		{"create over live file", []string{"v1"}, Precondition{MustNotExist: true}, &v1},
 		{"update a missing file", nil, Precondition{BaseHash: v1}, nil},
 		{"no precondition", []string{"v1"}, Precondition{}, &v1},
