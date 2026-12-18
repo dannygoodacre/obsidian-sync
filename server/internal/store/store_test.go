@@ -1,0 +1,425 @@
+package store
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"path/filepath"
+	"testing"
+	"time"
+)
+
+// newTestStore opens a fresh database in a temp dir. Tests use real SQLite
+// rather than mocks, so they exercise the actual SQL and transactions.
+func newTestStore(t *testing.T) *Store {
+	t.Helper()
+
+	store, err := Open(context.Background(), filepath.Join(t.TempDir(), "test.db"))
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+
+	t.Cleanup(func() { _ = store.Close() })
+
+	// Reverse unordered results so a query that relies on row order without ORDER BY fails.
+	_, err = store.db.Exec("PRAGMA reverse_unordered_selects = ON")
+	if err != nil {
+		t.Fatalf("enable reverse_unordered_selects: %v", err)
+	}
+
+	return store
+}
+
+func TestOpen_PragmasApplied(t *testing.T) {
+	store := newTestStore(t)
+	ctx := context.Background()
+
+	var mode string
+	if err := store.db.QueryRowContext(ctx, "SELECT * FROM pragma_journal_mode").Scan(&mode); err != nil {
+		t.Fatalf("query journal_mode: %v", err)
+	}
+	if mode != "wal" {
+		t.Errorf("journal_mode = %q, want %q", mode, "wal")
+	}
+
+	var fk int
+	if err := store.db.QueryRowContext(ctx, "PRAGMA foreign_keys").Scan(&fk); err != nil {
+		t.Fatalf("query foreign_keys: %v", err)
+	}
+	if fk != 1 {
+		t.Errorf("foreign_keys = %d, want 1", fk)
+	}
+}
+
+func TestOpen_AppliesMigrations(t *testing.T) {
+	ctx := context.Background()
+	path := filepath.Join(t.TempDir(), "test.db")
+
+	// Open twice: the second Open must skip already-applied migrations.
+	for i := range 2 {
+		store, err := Open(ctx, path)
+		if err != nil {
+			t.Fatalf("Open #%d: %v", i+1, err)
+		}
+
+		var version int
+		if err := store.db.QueryRowContext(ctx, "PRAGMA user_version").Scan(&version); err != nil {
+			t.Fatalf("read user_version: %v", err)
+		}
+		if version != 1 {
+			t.Errorf("Open #%d: user_version = %d, want 1", i+1, version)
+		}
+
+		if err := store.Close(); err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+	}
+}
+
+func hashOf(s string) string {
+	sum := sha256.Sum256([]byte(s))
+	return hex.EncodeToString(sum[:])
+}
+
+func metaSeq(t *testing.T, s *Store) int64 {
+	t.Helper()
+	var seq int64
+	if err := s.db.QueryRowContext(context.Background(), "SELECT seq FROM meta").Scan(&seq); err != nil {
+		t.Fatalf("read meta.seq: %v", err)
+	}
+	return seq
+}
+
+// mustPut fails the test if Put errors.
+func mustPut(t *testing.T, s *Store, path, content string, pre Precondition) PutResult {
+	t.Helper()
+	res, err := s.Put(context.Background(), path, "test", []byte(content), pre)
+	if err != nil {
+		t.Fatalf("Put %s %q: %v", path, content, err)
+	}
+	return res
+}
+
+func TestPut_Create(t *testing.T) {
+	s := newTestStore(t)
+
+	res := mustPut(t, s, "a.md", "v1", Precondition{MustNotExist: true})
+
+	if res.Seq != 1 || res.Hash != hashOf("v1") || res.Unchanged {
+		t.Errorf("got %+v, want seq 1, hash of v1, Unchanged false", res)
+	}
+
+	changes, _, _, err := s.Changes(context.Background(), 0, 500)
+	if err != nil {
+		t.Fatalf("Changes: %v", err)
+	}
+	if len(changes) != 1 || changes[0].Path != "a.md" || changes[0].Hash == nil || *changes[0].Hash != hashOf("v1") {
+		t.Errorf("Changes(0) = %+v, want one change: a.md at hash of v1", changes)
+	}
+}
+
+func TestPut_Update(t *testing.T) {
+	s := newTestStore(t)
+	mustPut(t, s, "a.md", "v1", Precondition{MustNotExist: true})
+
+	res := mustPut(t, s, "a.md", "v2", Precondition{BaseHash: hashOf("v1")})
+
+	if res.Seq != 2 || res.Hash != hashOf("v2") {
+		t.Errorf("got %+v, want seq 2, hash of v2", res)
+	}
+}
+
+func TestPut_Conflict(t *testing.T) {
+	v1, v2 := hashOf("v1"), hashOf("v2")
+
+	tests := []struct {
+		name     string
+		setup    []string // contents written to a.md in order before the Put under test
+		pre      Precondition
+		wantHash *string
+	}{
+		{"stale base", []string{"v1", "v2"}, Precondition{BaseHash: v1}, &v2},
+		{"create over live file", []string{"v1"}, Precondition{MustNotExist: true}, &v1},
+		{"update a missing file", nil, Precondition{BaseHash: v1}, nil},
+		{"no precondition", []string{"v1"}, Precondition{}, &v1},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			s := newTestStore(t)
+			pre := Precondition{MustNotExist: true}
+			for _, c := range tt.setup {
+				mustPut(t, s, "a.md", c, pre)
+				pre = Precondition{BaseHash: hashOf(c)}
+			}
+			before := metaSeq(t, s)
+
+			_, err := s.Put(context.Background(), "a.md", "test", []byte("mine"), tt.pre)
+
+			var conflict *ConflictError
+			if !errors.As(err, &conflict) {
+				t.Fatalf("err = %v, want *ConflictError", err)
+			}
+			if (conflict.CurrentHash == nil) != (tt.wantHash == nil) ||
+				(tt.wantHash != nil && *conflict.CurrentHash != *tt.wantHash) {
+				t.Errorf("CurrentHash = %v, want %v", conflict.CurrentHash, tt.wantHash)
+			}
+			if after := metaSeq(t, s); after != before {
+				t.Errorf("seq moved from %d to %d on conflict", before, after)
+			}
+		})
+	}
+}
+
+func TestPut_IdempotentRetry(t *testing.T) {
+	s := newTestStore(t)
+	mustPut(t, s, "a.md", "v1", Precondition{MustNotExist: true})
+	first := mustPut(t, s, "a.md", "v2", Precondition{BaseHash: hashOf("v1")})
+
+	// Same request again, as if the first response was lost.
+	retry := mustPut(t, s, "a.md", "v2", Precondition{BaseHash: hashOf("v1")})
+
+	if !retry.Unchanged || retry.Seq != first.Seq {
+		t.Errorf("retry = %+v, want Unchanged with seq %d", retry, first.Seq)
+	}
+	if got := metaSeq(t, s); got != first.Seq {
+		t.Errorf("meta.seq = %d, want %d", got, first.Seq)
+	}
+}
+
+func TestPut_IdempotentRetry_Create(t *testing.T) {
+	s := newTestStore(t)
+	first := mustPut(t, s, "a.md", "v1", Precondition{MustNotExist: true})
+
+	retry := mustPut(t, s, "a.md", "v1", Precondition{MustNotExist: true})
+
+	if !retry.Unchanged || retry.Seq != first.Seq {
+		t.Errorf("retry = %+v, want Unchanged with seq %d", retry, first.Seq)
+	}
+	if got := metaSeq(t, s); got != first.Seq {
+		t.Errorf("meta.seq = %d, want %d", got, first.Seq)
+	}
+}
+
+func TestDelete_Tombstone(t *testing.T) {
+	s := newTestStore(t)
+	mustPut(t, s, "a.md", "v1", Precondition{MustNotExist: true})
+
+	seq, err := s.Delete(context.Background(), "a.md", "test", hashOf("v1"))
+	if err != nil {
+		t.Fatalf("Delete: %v", err)
+	}
+	if seq != 2 {
+		t.Errorf("seq = %d, want 2", seq)
+	}
+
+	changes, _, _, err := s.Changes(context.Background(), 0, 500)
+	if err != nil {
+		t.Fatalf("Changes: %v", err)
+	}
+	if len(changes) != 1 || changes[0].Path != "a.md" || changes[0].Hash != nil || changes[0].Seq != 2 {
+		t.Errorf("Changes(0) = %+v, want one tombstone for a.md at seq 2", changes)
+	}
+}
+
+func TestDelete_Twice(t *testing.T) {
+	s := newTestStore(t)
+	mustPut(t, s, "a.md", "v1", Precondition{MustNotExist: true})
+	first, err := s.Delete(context.Background(), "a.md", "test", hashOf("v1"))
+	if err != nil {
+		t.Fatalf("Delete: %v", err)
+	}
+
+	second, err := s.Delete(context.Background(), "a.md", "test", hashOf("v1"))
+
+	if err != nil || second != first {
+		t.Errorf("second Delete = (%d, %v), want (%d, nil)", second, err, first)
+	}
+	if got := metaSeq(t, s); got != first {
+		t.Errorf("meta.seq = %d, want %d", got, first)
+	}
+}
+
+func TestDelete_Conflict(t *testing.T) {
+	s := newTestStore(t)
+	mustPut(t, s, "a.md", "v1", Precondition{MustNotExist: true})
+	mustPut(t, s, "a.md", "v2", Precondition{BaseHash: hashOf("v1")})
+	before := metaSeq(t, s)
+
+	_, err := s.Delete(context.Background(), "a.md", "test", hashOf("v1"))
+
+	var conflict *ConflictError
+	if !errors.As(err, &conflict) {
+		t.Fatalf("err = %v, want *ConflictError", err)
+	}
+	if conflict.CurrentHash == nil || *conflict.CurrentHash != hashOf("v2") {
+		t.Errorf("CurrentHash = %v, want hash of v2", conflict.CurrentHash)
+	}
+	if after := metaSeq(t, s); after != before {
+		t.Errorf("seq moved from %d to %d on conflict", before, after)
+	}
+}
+
+func TestDelete_NotFound(t *testing.T) {
+	s := newTestStore(t)
+
+	_, err := s.Delete(context.Background(), "nope.md", "test", hashOf("v1"))
+
+	if !errors.Is(err, ErrNotFound) {
+		t.Errorf("err = %v, want ErrNotFound", err)
+	}
+}
+
+func TestPut_RecreateAfterDelete(t *testing.T) {
+	s := newTestStore(t)
+	mustPut(t, s, "a.md", "v1", Precondition{MustNotExist: true})
+	if _, err := s.Delete(context.Background(), "a.md", "test", hashOf("v1")); err != nil {
+		t.Fatalf("Delete: %v", err)
+	}
+
+	res := mustPut(t, s, "a.md", "v2", Precondition{MustNotExist: true})
+
+	if res.Seq != 3 {
+		t.Errorf("seq = %d, want 3", res.Seq)
+	}
+}
+
+func TestChanges_Paging(t *testing.T) {
+	s := newTestStore(t)
+	ctx := context.Background()
+	for i := range 1200 {
+		mustPut(t, s, fmt.Sprintf("%04d.md", i), fmt.Sprint(i), Precondition{MustNotExist: true})
+	}
+
+	var since int64
+	for i, want := range []struct {
+		n    int
+		more bool
+	}{{500, true}, {500, true}, {200, false}} {
+		changes, next, more, err := s.Changes(ctx, since, 500)
+		if err != nil {
+			t.Fatalf("page %d: %v", i+1, err)
+		}
+		if len(changes) != want.n || more != want.more {
+			t.Errorf("page %d: got %d changes, more=%v; want %d, more=%v", i+1, len(changes), more, want.n, want.more)
+		}
+		if len(changes) > 0 && changes[0].Seq != since+1 {
+			t.Errorf("page %d: first seq = %d, want %d", i+1, changes[0].Seq, since+1)
+		}
+		since = next
+	}
+
+	// Caught up: an empty, non-nil page, and the cursor stays put.
+	changes, next, more, err := s.Changes(ctx, since, 500)
+	if err != nil || changes == nil || len(changes) != 0 || next != since || more {
+		t.Errorf("after last page: changes=%v next=%d more=%v err=%v; want [] %d false nil", changes, next, more, err, since)
+	}
+}
+
+func TestChanges_InvalidLimit(t *testing.T) {
+	s := newTestStore(t)
+
+	if _, _, _, err := s.Changes(context.Background(), 0, 0); err == nil {
+		t.Error("Changes with limit 0: want error, got nil")
+	}
+}
+
+func TestChanges_EditedFileAppearsOnce(t *testing.T) {
+	s := newTestStore(t)
+	mustPut(t, s, "a.md", "v1", Precondition{MustNotExist: true})
+	mustPut(t, s, "a.md", "v2", Precondition{BaseHash: hashOf("v1")})
+	mustPut(t, s, "a.md", "v3", Precondition{BaseHash: hashOf("v2")})
+
+	changes, _, _, err := s.Changes(context.Background(), 0, 500)
+	if err != nil {
+		t.Fatalf("Changes: %v", err)
+	}
+	if len(changes) != 1 || changes[0].Seq != 3 || *changes[0].Hash != hashOf("v3") {
+		t.Errorf("Changes(0) = %+v, want only a.md at seq 3 with hash of v3", changes)
+	}
+}
+
+func TestGetBlob(t *testing.T) {
+	s := newTestStore(t)
+	ctx := context.Background()
+	mustPut(t, s, "a.md", "hello", Precondition{MustNotExist: true})
+
+	got, err := s.GetBlob(ctx, hashOf("hello"))
+	if err != nil || !bytes.Equal(got, []byte("hello")) {
+		t.Errorf("GetBlob = (%q, %v), want (\"hello\", nil)", got, err)
+	}
+
+	for _, hash := range []string{hashOf("missing"), "x' OR 1=1 --"} {
+		if _, err := s.GetBlob(ctx, hash); !errors.Is(err, ErrNotFound) {
+			t.Errorf("GetBlob(%q) err = %v, want ErrNotFound", hash, err)
+		}
+	}
+}
+
+func TestGC(t *testing.T) {
+	s := newTestStore(t)
+	ctx := context.Background()
+	mustPut(t, s, "a.md", "old", Precondition{MustNotExist: true})
+	mustPut(t, s, "a.md", "recent", Precondition{BaseHash: hashOf("old")})
+	mustPut(t, s, "a.md", "live", Precondition{BaseHash: hashOf("recent")})
+
+	// Backdate: "old" replaced 31 days ago, "recent" 1 day ago, "live" untouched for 90 days.
+	now := time.Now()
+	for hash, age := range map[string]time.Duration{
+		hashOf("old"):    31 * 24 * time.Hour,
+		hashOf("recent"): 24 * time.Hour,
+		hashOf("live"):   90 * 24 * time.Hour,
+	} {
+		if _, err := s.db.ExecContext(ctx, "UPDATE blobs SET touched = ? WHERE hash = ?", now.Add(-age).Unix(), hash); err != nil {
+			t.Fatalf("backdate: %v", err)
+		}
+	}
+
+	n, err := s.GC(ctx, now.Add(-30*24*time.Hour))
+	if err != nil {
+		t.Fatalf("GC: %v", err)
+	}
+	if n != 1 {
+		t.Errorf("GC deleted %d blobs, want 1", n)
+	}
+	for content, wantKept := range map[string]bool{"old": false, "recent": true, "live": true} {
+		_, err := s.GetBlob(ctx, hashOf(content))
+		if kept := err == nil; kept != wantKept {
+			t.Errorf("blob %q kept=%v, want %v (err %v)", content, kept, wantKept, err)
+		}
+	}
+}
+
+func TestInvariant_BlobHashMatchesData(t *testing.T) {
+	s := newTestStore(t)
+	mustPut(t, s, "a.md", "v1", Precondition{MustNotExist: true})
+	mustPut(t, s, "a.md", "v2", Precondition{BaseHash: hashOf("v1")})
+	mustPut(t, s, "b.md", "v1", Precondition{MustNotExist: true}) // same content: shares a blob
+
+	rows, err := s.db.QueryContext(context.Background(), "SELECT hash, data FROM blobs")
+	if err != nil {
+		t.Fatalf("query blobs: %v", err)
+	}
+	defer rows.Close()
+	n := 0
+	for rows.Next() {
+		var hash string
+		var data []byte
+		if err := rows.Scan(&hash, &data); err != nil {
+			t.Fatalf("scan: %v", err)
+		}
+		sum := sha256.Sum256(data)
+		if hex.EncodeToString(sum[:]) != hash {
+			t.Errorf("blob %s: data hashes to %x", hash, sum)
+		}
+		n++
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatalf("rows: %v", err)
+	}
+	if n != 2 {
+		t.Errorf("blob count = %d, want 2 (v1 shared by a.md and b.md)", n)
+	}
+}

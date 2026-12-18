@@ -1,0 +1,26 @@
+# Go
+*.exe
+*.exe~
+*.dll
+*.so
+*.dylib
+*.test
+*.out
+coverage.*
+go.work
+go.work.sum
+/server/syncd
+
+# SQLite databases (local vaults, test leftovers)
+*.db
+*.db-wal
+*.db-shm
+
+# JetBrains
+.idea/
+*.iml
+
+# OS / editor
+.DS_Store
+*.swp
+.env
