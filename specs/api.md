@@ -29,6 +29,7 @@ The server normalises each path, then validates it. If validation fails, it retu
   - start with `/`
   - contain an empty, `.` or `..` segment
   - contain a backslash or NUL
+  - contain invalid UTF-8: JSON can't represent it, so different paths would look the same in `/v1/changes`
 - No segment starts with `.` (this excludes `.obsidian/`, `.trash/` and `.git/`).
 - At most 1024 bytes.
 
