@@ -119,7 +119,3 @@ func writeConflict(w http.ResponseWriter, conflict *store.ConflictError) {
 		Seq:         conflict.Seq,
 	})
 }
-
-func notImplemented(w http.ResponseWriter) {
-	writeError(w, http.StatusNotImplemented, "not_implemented", "not implemented yet")
-}
