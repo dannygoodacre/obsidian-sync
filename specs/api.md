@@ -41,11 +41,11 @@ All routes are under `/v1`. Requests and responses use JSON unless the route car
 
 **Headers on every `/v1` request**
 - `Authorization: Bearer <SYNC_TOKEN>`, compared in constant time. If it's missing or wrong: `401 unauthorized`.
-- `X-Device-Id: <string>`, 1–64 bytes of printable ASCII with no spaces (`0x21`–`0x7E`). It's required on writes. If it's missing or invalid on a write: `400 bad_request`.
+- `X-Device-Id: <string>`, 1–64 bytes of printable ASCII with no spaces (`0x21`–`0x7E`). It's required on writes. If it's missing, invalid or sent more than once on a write: `400 bad_request`.
 
 **Error body** (every 4xx/5xx, including the router's own responses): `{"error": "<code>", "message": "<human text>"}`. Some errors add fields (`412` and `409` below). An unknown route is `404 not_found`; a wrong method on a known route is `405 method_not_allowed`. An unexpected server error is `500 internal`, with the details logged rather than returned.
 
-**Validation order.** When a request has several problems, the first check that fails decides the response: auth (`401`), path (`400 invalid_path`), device ID (`400 bad_request`), precondition headers (`428` or `400`), body size (`413`), then the write itself (`412`, then `409`).
+**Validation order.** When a request has several problems, the first check that fails decides the response: auth (`401`), path (`400 invalid_path`), device ID (`400 bad_request`), precondition headers (`428` or `400`), `Content-Range` on a PUT (`400`), body size (`413`), then the write itself (`412`, then `409`).
 
 ### GET /v1/changes?since={seq}&limit={n}
 
@@ -87,9 +87,16 @@ A precondition header that is present but empty, or sent more than once, is malf
 | Both `If-Match` and `If-None-Match`, or a malformed value | `400` | `bad_request` |
 | Case collision | `409` | `case_collision`, plus `"existing_path"` |
 | Too large | `413` | `too_large` |
+| `Content-Range` sent, or the body can't be read in full | `400` | `bad_request` |
 | Bad path | `400` | `invalid_path` |
 
 A request that fails both the precondition and the case-collision check gets `412`.
+
+In a `412` body, `seq` is the row's seq. If the path has never existed there is no row, so `current_hash` is `null` and `seq` is `0`; a deleted file has `current_hash` `null` and its tombstone's seq.
+
+**Partial uploads:** not supported. A PUT with a `Content-Range` header is `400 bad_request`, so part of a file never replaces the whole file.
+
+**Incomplete body:** if reading the body fails for any reason other than size (a dropped connection, malformed chunked encoding), nothing is stored and the response is `400 bad_request`. It's a client or network fault, so it isn't logged as a server error.
 
 **Idempotent retry:** a PUT whose body hash equals the current hash returns `200` with the current seq, whatever the preconditions, so clients can retry safely after a lost response (server I6).
 

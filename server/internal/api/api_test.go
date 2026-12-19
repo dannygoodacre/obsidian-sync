@@ -1,13 +1,22 @@
 package api
 
 import (
+	"bufio"
+	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
 	"io"
+	"log"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"obsidian-sync/internal/store"
 )
@@ -17,6 +26,12 @@ const testToken = "test-token-0123456789abcdef0123456789abcdef"
 // newTestServer runs the real handler against a real store in a temp dir.
 func newTestServer(t *testing.T) *httptest.Server {
 	t.Helper()
+	srv, _ := newTestServerAndStore(t)
+	return srv
+}
+
+func newTestServerAndStore(t *testing.T) (*httptest.Server, *store.Store) {
+	t.Helper()
 	st, err := store.Open(context.Background(), filepath.Join(t.TempDir(), "test.db"))
 	if err != nil {
 		t.Fatalf("store.Open: %v", err)
@@ -25,7 +40,7 @@ func newTestServer(t *testing.T) *httptest.Server {
 
 	srv := httptest.NewServer(New(st, testToken, 1024).Handler()) // 1 KiB cap, so 413 is easy to test
 	t.Cleanup(srv.Close)
-	return srv
+	return srv, st
 }
 
 // call sends a request with a valid token and device ID unless overridden in headers.
@@ -56,6 +71,68 @@ func call(t *testing.T, srv *httptest.Server, method, path, body string, headers
 		t.Fatalf("read body: %v", err)
 	}
 	return resp, string(b)
+}
+
+// put sends a PUT that must succeed, and checks the hash and ETag against the content.
+func put(t *testing.T, srv *httptest.Server, path, content string, headers ...string) putBody {
+	t.Helper()
+	resp, body := call(t, srv, "PUT", "/v1/files/"+path, content, headers...)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("PUT %s: %d %s, want 200", path, resp.StatusCode, body)
+	}
+	var got putBody
+	if err := json.Unmarshal([]byte(body), &got); err != nil {
+		t.Fatalf("PUT %s: body %s: %v", path, body, err)
+	}
+	if want := hashOf(content); got.Hash != want || resp.Header.Get("ETag") != quote(want) {
+		t.Errorf("PUT %s: hash %s, ETag %s, want %s", path, got.Hash, resp.Header.Get("ETag"), want)
+	}
+	return got
+}
+
+// feed returns the whole change feed. If it is the same before and after a request, the request
+// wrote nothing: every write takes a new seq (I1).
+func feed(t *testing.T, srv *httptest.Server) string {
+	t.Helper()
+	resp, body := call(t, srv, "GET", "/v1/changes", "")
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /v1/changes: %d %s, want 200", resp.StatusCode, body)
+	}
+	return body
+}
+
+// wantError checks the status and error code, that there is a message, and that the feed is still
+// what it was before the request. It returns the decoded body.
+func wantError(t *testing.T, srv *httptest.Server, feedBefore string, resp *http.Response, body string, status int, code string) map[string]any {
+	t.Helper()
+	var got map[string]any
+	if err := json.Unmarshal([]byte(body), &got); err != nil {
+		t.Fatalf("body %q: %v", body, err)
+	}
+	message, _ := got["message"].(string)
+	if resp.StatusCode != status || got["error"] != code || message == "" {
+		t.Errorf("got %d %s, want %d %s with a message", resp.StatusCode, body, status, code)
+	}
+	if after := feed(t, srv); after != feedBefore {
+		t.Errorf("rejected write changed the feed:\nbefore %safter  %s", feedBefore, after)
+	}
+	return got
+}
+
+func hashOf(content string) string {
+	sum := sha256.Sum256([]byte(content))
+	return hex.EncodeToString(sum[:])
+}
+
+func quote(hash string) string { return `"` + hash + `"` }
+
+// captureLog redirects the default logger, which slog also writes to, until the test ends.
+func captureLog(t *testing.T) *bytes.Buffer {
+	t.Helper()
+	var logs bytes.Buffer
+	log.SetOutput(&logs)
+	t.Cleanup(func() { log.SetOutput(os.Stderr) })
+	return &logs
 }
 
 func TestAuth(t *testing.T) { // AT11
@@ -92,7 +169,7 @@ func TestChanges_HTTP(t *testing.T) {
 		t.Errorf("empty DB: body %q, want %q", body, want)
 	}
 
-	// shortcut: only the 400 paths; add a "returns changes" case once PUT works over HTTP.
+	// TestPut_HTTP_CreateUpdate covers a feed with changes in it.
 	for _, q := range []string{"since=abc", "since=-1", "limit=0", "limit=1001", "limit=x"} {
 		resp, body := call(t, srv, "GET", "/v1/changes?"+q, "")
 		if resp.StatusCode != http.StatusBadRequest || !strings.Contains(body, `"error":"bad_request"`) {
@@ -105,36 +182,287 @@ func TestGetBlob_HTTP(t *testing.T) {
 	t.Skip("TODO(#6): after a PUT, GET /v1/blobs/{hash} -> 200 + bytes + ETag; unknown hash -> 404 not_found")
 }
 
-func TestPut_HTTP_CreateUpdate(t *testing.T) {
-	t.Skip("TODO(#9): If-None-Match: * -> 200 seq 1; If-Match: \"<hash>\" -> 200 seq 2")
+func TestPut_HTTP_CreateUpdate(t *testing.T) { // AT1, AT2, I1
+	srv := newTestServer(t)
+
+	created := put(t, srv, "a.md", "one", "If-None-Match", "*")
+	if want := (putBody{Path: "a.md", Hash: hashOf("one"), Seq: 1}); created != want {
+		t.Errorf("create = %+v, want %+v", created, want)
+	}
+	if got, want := feed(t, srv), `{"changes":[{"path":"a.md","hash":"`+hashOf("one")+`","seq":1}],"next":1,"more":false}`+"\n"; got != want {
+		t.Errorf("feed after create = %s, want %s", got, want)
+	}
+
+	updated := put(t, srv, "a.md", "two", "If-Match", quote(created.Hash))
+	if want := (putBody{Path: "a.md", Hash: hashOf("two"), Seq: 2}); updated != want {
+		t.Errorf("update = %+v, want %+v", updated, want)
+	}
 }
 
-func TestPut_HTTP_Conflict(t *testing.T) {
-	t.Skip("TODO(#9): stale If-Match -> 412, body has current_hash")
+func TestPut_HTTP_Conflict(t *testing.T) { // AT3
+	srv := newTestServer(t)
+	put(t, srv, "a.md", "one", "If-None-Match", "*")
+	put(t, srv, "a.md", "two", "If-Match", quote(hashOf("one")))
+	before := feed(t, srv)
+
+	tests := []struct {
+		name, path, header, value string
+		wantHash                  any
+		wantSeq                   float64
+	}{
+		{"stale If-Match", "a.md", "If-Match", quote(hashOf("one")), hashOf("two"), 2},
+		{"create over a live file", "a.md", "If-None-Match", "*", hashOf("two"), 2},
+		{"update of a missing file", "new.md", "If-Match", quote(hashOf("one")), nil, 0},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			resp, body := call(t, srv, "PUT", "/v1/files/"+tt.path, "three", tt.header, tt.value)
+			got := wantError(t, srv, before, resp, body, http.StatusPreconditionFailed, "conflict")
+			hash, sent := got["current_hash"]
+			if !sent || hash != tt.wantHash || got["seq"] != tt.wantSeq {
+				t.Errorf("body %s, want current_hash %v and seq %v", body, tt.wantHash, tt.wantSeq)
+			}
+		})
+	}
+}
+
+func TestPut_HTTP_IdempotentRetry(t *testing.T) { // AT4, I6
+	srv := newTestServer(t)
+	put(t, srv, "a.md", "one", "If-None-Match", "*")
+	want := put(t, srv, "a.md", "two", "If-Match", quote(hashOf("one")))
+	before := feed(t, srv)
+
+	for _, pre := range [][]string{{"If-Match", quote(hashOf("one"))}, {"If-None-Match", "*"}} {
+		if got := put(t, srv, "a.md", "two", pre...); got != want {
+			t.Errorf("retry with %v = %+v, want %+v", pre, got, want)
+		}
+	}
+	if after := feed(t, srv); after != before {
+		t.Errorf("retry changed the feed:\nbefore %safter  %s", before, after)
+	}
+}
+
+func TestPut_HTTP_Recreate(t *testing.T) { // AT6, I5
+	srv, st := newTestServerAndStore(t)
+	put(t, srv, "a.md", "one", "If-None-Match", "*")
+	if _, err := st.Delete(context.Background(), "a.md", "test", hashOf("one")); err != nil {
+		t.Fatalf("Delete: %v", err)
+	}
+
+	if got := put(t, srv, "a.md", "one", "If-None-Match", "*"); got.Seq != 3 {
+		t.Errorf("recreate seq = %d, want 3", got.Seq)
+	}
 }
 
 func TestPut_HTTP_PreconditionRequired(t *testing.T) {
-	t.Skip("TODO(#9): no If-Match and no If-None-Match -> 428 precondition_required")
+	srv := newTestServer(t)
+	before := feed(t, srv)
+
+	resp, body := call(t, srv, "PUT", "/v1/files/a.md", "one")
+	wantError(t, srv, before, resp, body, http.StatusPreconditionRequired, "precondition_required")
+}
+
+func TestPut_HTTP_BadPrecondition(t *testing.T) {
+	srv := newTestServer(t)
+	hash := put(t, srv, "a.md", "one", "If-None-Match", "*").Hash
+	before := feed(t, srv)
+
+	for _, headers := range [][]string{
+		{"If-Match", quote(hash), "If-None-Match", "*"},
+		{"If-Match", hash},
+		{"If-Match", "W/" + quote(hash)},
+		{"If-None-Match", quote(hash)},
+	} {
+		t.Run(strings.Join(headers, " "), func(t *testing.T) {
+			resp, body := call(t, srv, "PUT", "/v1/files/a.md", "two", headers...)
+			wantError(t, srv, before, resp, body, http.StatusBadRequest, "bad_request")
+		})
+	}
 }
 
 func TestPut_HTTP_MissingDeviceID(t *testing.T) {
-	t.Skip("TODO(#9): no X-Device-Id -> 400")
+	srv := newTestServer(t)
+	before := feed(t, srv)
+
+	for _, id := range []string{"", strings.Repeat("x", 65), "my phone", "téléphone"} {
+		t.Run(id, func(t *testing.T) {
+			resp, body := call(t, srv, "PUT", "/v1/files/a.md", "one", "If-None-Match", "*", "X-Device-Id", id)
+			wantError(t, srv, before, resp, body, http.StatusBadRequest, "bad_request")
+		})
+	}
+
+	t.Run("sent twice", func(t *testing.T) {
+		h := http.Header{"X-Device-Id": {"phone", "laptop"}}
+		if id, ok := deviceID(&http.Request{Header: h}); ok {
+			t.Errorf("deviceID accepted %v as %q", h, id)
+		}
+	})
+
+	// Both ends of the allowed range, at the maximum length.
+	put(t, srv, "a.md", "one", "If-None-Match", "*", "X-Device-Id", "!"+strings.Repeat("~", 63))
 }
 
 func TestPut_HTTP_TooLarge(t *testing.T) {
-	t.Skip("TODO(#9): body over the 1 KiB test cap -> 413 too_large")
+	srv := newTestServer(t)
+
+	put(t, srv, "max.md", strings.Repeat("x", 1024), "If-None-Match", "*") // exactly the cap is allowed
+	before := feed(t, srv)
+
+	resp, body := call(t, srv, "PUT", "/v1/files/over.md", strings.Repeat("x", 1025), "If-None-Match", "*")
+	wantError(t, srv, before, resp, body, http.StatusRequestEntityTooLarge, "too_large")
 }
 
-func TestPut_HTTP_InvalidPath(t *testing.T) {
-	t.Skip("TODO(#9): PUT /v1/files/.obsidian/app.json -> 400 invalid_path")
+func TestPut_HTTP_EmptyBody(t *testing.T) {
+	srv := newTestServer(t)
+
+	got := put(t, srv, "empty.md", "", "If-None-Match", "*")
+	if want := "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"; got.Hash != want {
+		t.Errorf("hash = %s, want %s", got.Hash, want)
+	}
 }
 
-func TestPut_HTTP_CaseCollision(t *testing.T) {
-	t.Skip("TODO(#9): PUT Note.md, then PUT note.md with If-None-Match: * -> 409 case_collision")
+// A part of a file must never replace the whole file.
+func TestPut_HTTP_ContentRange(t *testing.T) {
+	srv := newTestServer(t)
+	hash := put(t, srv, "a.md", "the whole note", "If-None-Match", "*").Hash
+	before := feed(t, srv)
+
+	resp, body := call(t, srv, "PUT", "/v1/files/a.md", "part", "If-Match", quote(hash), "Content-Range", "bytes 0-3/14")
+	wantError(t, srv, before, resp, body, http.StatusBadRequest, "bad_request")
 }
 
-func TestPut_HTTP_NFDPath(t *testing.T) {
-	t.Skip("TODO(#9): PUT NFD café.md, then If-Match on the NFC form hits the same file")
+// A partly received body must never replace the stored file.
+func TestPut_HTTP_IncompleteBody(t *testing.T) {
+	srv := newTestServer(t)
+	hash := put(t, srv, "a.md", "the whole note", "If-None-Match", "*").Hash
+	before := feed(t, srv)
+
+	for _, tt := range []struct{ name, framingAndBody string }{
+		{"shorter than Content-Length", "Content-Length: 100\r\n\r\npartial"},
+		{"nothing after the headers", "Content-Length: 100\r\n\r\n"},
+		{"no final chunk", "Transfer-Encoding: chunked\r\n\r\n7\r\npartial\r\n"},
+		{"malformed chunk size", "Transfer-Encoding: chunked\r\n\r\n7\r\npartial\r\nzz\r\n"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			logs := captureLog(t)
+
+			// A raw connection, because Go's client refuses to send a broken body.
+			conn, err := net.Dial("tcp", srv.Listener.Addr().String())
+			if err != nil {
+				t.Fatalf("dial: %v", err)
+			}
+			defer conn.Close()
+			_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
+			request := "PUT /v1/files/a.md HTTP/1.1\r\nHost: test\r\nAuthorization: Bearer " + testToken +
+				"\r\nX-Device-Id: test\r\nIf-Match: " + quote(hash) + "\r\n" + tt.framingAndBody
+			if _, err := io.WriteString(conn, request); err != nil {
+				t.Fatalf("write: %v", err)
+			}
+			// Close only the sending side: the server sees a dropped upload, and the response is still readable.
+			if err := conn.(*net.TCPConn).CloseWrite(); err != nil {
+				t.Fatalf("close write: %v", err)
+			}
+
+			resp, err := http.ReadResponse(bufio.NewReader(conn), nil)
+			if err != nil {
+				t.Fatalf("read response: %v", err)
+			}
+			defer resp.Body.Close()
+			body, err := io.ReadAll(resp.Body)
+			if err != nil {
+				t.Fatalf("read body: %v", err)
+			}
+			wantError(t, srv, before, resp, string(body), http.StatusBadRequest, "bad_request")
+			if logs.Len() > 0 {
+				t.Errorf("logged %q, want nothing", logs)
+			}
+		})
+	}
+}
+
+func TestPut_HTTP_InvalidPath(t *testing.T) { // AT12
+	srv := newTestServer(t)
+	before := feed(t, srv)
+
+	// If the client sent %2E%2E as a literal "..", the router would redirect to /v1/x.md and
+	// answer 404, so invalid_path also shows that it arrived encoded.
+	for _, path := range []string{".obsidian/app.json", "%2E%2E/x.md"} {
+		t.Run(path, func(t *testing.T) {
+			resp, body := call(t, srv, "PUT", "/v1/files/"+path, "one", "If-None-Match", "*")
+			wantError(t, srv, before, resp, body, http.StatusBadRequest, "invalid_path")
+		})
+	}
+}
+
+func TestPut_HTTP_CaseCollision(t *testing.T) { // AT7, I7
+	srv := newTestServer(t)
+	put(t, srv, "Note.md", "one", "If-None-Match", "*")
+	before := feed(t, srv)
+
+	resp, body := call(t, srv, "PUT", "/v1/files/note.md", "two", "If-None-Match", "*")
+	got := wantError(t, srv, before, resp, body, http.StatusConflict, "case_collision")
+	if got["existing_path"] != "Note.md" {
+		t.Errorf("existing_path = %v, want Note.md", got["existing_path"])
+	}
+}
+
+func TestPut_HTTP_NFDPath(t *testing.T) { // AT8
+	srv := newTestServer(t)
+	const nfd, nfc = "cafe\u0301.md", "caf\u00e9.md"
+
+	created := put(t, srv, nfd, "one", "If-None-Match", "*")
+	if created.Path != nfc {
+		t.Errorf("path = %+q, want %+q", created.Path, nfc)
+	}
+
+	put(t, srv, nfc, "two", "If-Match", quote(created.Hash))
+	if got, want := feed(t, srv), `{"changes":[{"path":"`+nfc+`","hash":"`+hashOf("two")+`","seq":2}],"next":2,"more":false}`+"\n"; got != want {
+		t.Errorf("feed = %s, want one row: %s", got, want)
+	}
+}
+
+// Each request also fails every later check, so any swap of two neighbouring checks changes a result.
+func TestPut_HTTP_ValidationOrder(t *testing.T) {
+	srv := newTestServer(t)
+	put(t, srv, "Note.md", "one", "If-None-Match", "*")
+	before := feed(t, srv)
+
+	tooLarge := strings.Repeat("x", 1025)
+	stale := quote(hashOf("stale"))
+	tests := []struct {
+		name, path, content string
+		headers             []string
+		status              int
+		code                string
+	}{
+		{"auth", ".bad.md", tooLarge, []string{"Authorization", "", "X-Device-Id", ""}, 401, "unauthorized"},
+		{"path", ".bad.md", tooLarge, []string{"X-Device-Id", ""}, 400, "invalid_path"},
+		{"device", "note.md", tooLarge, []string{"X-Device-Id", ""}, 400, "bad_request"},
+		{"precondition missing", "note.md", tooLarge, nil, 428, "precondition_required"},
+		{"precondition malformed", "note.md", tooLarge, []string{"If-Match", "x"}, 400, "bad_request"},
+		{"size", "note.md", tooLarge, []string{"If-Match", stale}, 413, "too_large"},
+		{"conflict before case collision", "note.md", "two", []string{"If-Match", stale}, 412, "conflict"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			resp, body := call(t, srv, "PUT", "/v1/files/"+tt.path, tt.content, tt.headers...)
+			wantError(t, srv, before, resp, body, tt.status, tt.code)
+		})
+	}
+}
+
+func TestPut_HTTP_StoreError(t *testing.T) {
+	srv, st := newTestServerAndStore(t)
+	logs := captureLog(t)
+	_ = st.Close() // every later store call fails
+
+	resp, body := call(t, srv, "PUT", "/v1/files/a.md", "one", "If-None-Match", "*")
+	if want := `{"error":"internal","message":"internal error"}` + "\n"; resp.StatusCode != http.StatusInternalServerError || body != want {
+		t.Errorf("got %d %s, want 500 %s", resp.StatusCode, body, want)
+	}
+	if !strings.Contains(logs.String(), "database is closed") {
+		t.Errorf("log %q does not contain the cause", logs)
+	}
 }
 
 func TestDelete_HTTP(t *testing.T) {
