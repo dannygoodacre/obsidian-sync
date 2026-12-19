@@ -5,6 +5,7 @@ import (
 	"crypto/subtle"
 	"encoding/json"
 	"net/http"
+	"strings"
 
 	"obsidian-sync/internal/store"
 )
@@ -48,10 +49,15 @@ func (s *Server) requireAuth(next http.Handler) http.Handler {
 	})
 }
 
-// deviceID returns the X-Device-Id header if it is 1-64 bytes.
+// deviceID returns the X-Device-Id header and whether it was sent once, as 1-64 bytes of printable ASCII with no spaces.
 func deviceID(r *http.Request) (string, bool) {
-	id := r.Header.Get("X-Device-Id")
-	return id, len(id) >= 1 && len(id) <= 64
+	ids := r.Header.Values("X-Device-Id")
+	if len(ids) != 1 {
+		return "", false
+	}
+	id := ids[0]
+	invalid := func(c rune) bool { return c < 0x21 || c > 0x7E }
+	return id, len(id) >= 1 && len(id) <= 64 && !strings.ContainsFunc(id, invalid)
 }
 
 type errorBody struct {
@@ -61,6 +67,7 @@ type errorBody struct {
 
 type conflictBody struct {
 	Error       string  `json:"error"` // always "conflict"
+	Message     string  `json:"message"`
 	CurrentHash *string `json:"current_hash"`
 	Seq         int64   `json:"seq"`
 }
@@ -102,6 +109,15 @@ func writeJSON(w http.ResponseWriter, status int, v any) {
 
 func writeError(w http.ResponseWriter, status int, code, message string) {
 	writeJSON(w, status, errorBody{Error: code, Message: message})
+}
+
+func writeConflict(w http.ResponseWriter, conflict *store.ConflictError) {
+	writeJSON(w, http.StatusPreconditionFailed, conflictBody{
+		Error:       "conflict",
+		Message:     "the file on the server does not match the precondition",
+		CurrentHash: conflict.CurrentHash,
+		Seq:         conflict.Seq,
+	})
 }
 
 func notImplemented(w http.ResponseWriter) {

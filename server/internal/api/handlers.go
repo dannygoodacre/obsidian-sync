@@ -2,6 +2,8 @@ package api
 
 import (
 	"errors"
+	"fmt"
+	"io"
 	"log/slog"
 	"net/http"
 	"strconv"
@@ -95,8 +97,66 @@ func (s *Server) handleGetBlob(w http.ResponseWriter, r *http.Request) {
 
 // PUT /v1/files/{path...}
 func (s *Server) handlePut(w http.ResponseWriter, r *http.Request) {
-	// TODO(#9): implement.
-	notImplemented(w)
+	path, err := normalizePath(r.PathValue("path"))
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_path", err.Error())
+		return
+	}
+
+	device, ok := deviceID(r)
+	if !ok {
+		writeError(w, http.StatusBadRequest, "bad_request", "X-Device-Id must be 1 to 64 printable ASCII characters with no spaces")
+		return
+	}
+
+	pre, err := parsePutPrecondition(r.Header)
+	if errors.Is(err, errPreconditionRequired) {
+		writeError(w, http.StatusPreconditionRequired, "precondition_required", "If-Match or If-None-Match is required")
+		return
+	}
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "bad_request", err.Error())
+		return
+	}
+
+	// Storing part of a file as the whole file would lose the rest of the note.
+	if len(r.Header.Values("Content-Range")) > 0 {
+		writeError(w, http.StatusBadRequest, "bad_request", "partial uploads (Content-Range) are not supported")
+		return
+	}
+
+	data, err := io.ReadAll(http.MaxBytesReader(w, r.Body, s.maxBytes))
+	if _, ok := errors.AsType[*http.MaxBytesError](err); ok {
+		writeError(w, http.StatusRequestEntityTooLarge, "too_large", fmt.Sprintf("body is larger than %d bytes", s.maxBytes))
+		return
+	}
+	if err != nil {
+		// data holds only part of the file here: storing it would replace a good note with a truncated one.
+		writeError(w, http.StatusBadRequest, "bad_request", "could not read the whole body")
+		return
+	}
+
+	result, err := s.store.Put(r.Context(), path, device, data, pre)
+	if conflict, ok := errors.AsType[*store.ConflictError](err); ok {
+		writeConflict(w, conflict)
+		return
+	}
+	if collision, ok := errors.AsType[*store.CaseCollisionError](err); ok { // I7
+		writeJSON(w, http.StatusConflict, caseCollisionBody{
+			Error:        "case_collision",
+			Message:      "another file's path differs only by case",
+			ExistingPath: collision.ExistingPath,
+		})
+		return
+	}
+	if err != nil {
+		slog.Error("put", "path", path, "err", err)
+		writeError(w, http.StatusInternalServerError, "internal", "internal error")
+		return
+	}
+
+	w.Header().Set("ETag", `"`+result.Hash+`"`)
+	writeJSON(w, http.StatusOK, putBody{Path: result.Path, Hash: result.Hash, Seq: result.Seq})
 }
 
 // DELETE /v1/files/{path...}
