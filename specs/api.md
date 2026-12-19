@@ -73,8 +73,10 @@ Returns rows with `seq > since`, in ascending seq order. `limit` defaults to 500
 
 The body is the raw file bytes, up to `SYNC_MAX_BYTES`. An empty body is valid (an empty file). Exactly one precondition header is required (both together is a `400`):
 
-- `If-Match: "<base hash>"`: update. Succeeds if the current live hash equals the base. The value must be exactly one double-quoted hash; anything else (unquoted, weak `W/"…"`, `*`, or a list) is `400 bad_request`.
+- `If-Match: "<base hash>"`: update. Succeeds if the current live hash equals the base. The value must be exactly one double-quoted hash (64 lowercase hex characters); anything else (unquoted, weak `W/"…"`, `*`, a list, or not a hash) is `400 bad_request`.
 - `If-None-Match: *`: create. Succeeds if there is no row, or the row is a tombstone. Any value other than `*` is `400 bad_request`.
+
+A precondition header that is present but empty, or sent more than once, is malformed (`400 bad_request`), not missing.
 
 | Result | Status | Body |
 |---|---|---|
@@ -95,7 +97,7 @@ A request that fails both the precondition and the case-collision check gets `41
 
 ### DELETE /v1/files/{path...}
 
-`If-Match: "<base hash>"` is required, in the same format as for PUT. Missing: `428 precondition_required`. Malformed, or `If-None-Match` sent: `400 bad_request`.
+`If-Match: "<base hash>"` is required, in the same format as for PUT. Missing: `428 precondition_required`. Malformed, or `If-None-Match` sent (even without `If-Match`): `400 bad_request`.
 
 - **`200`:** returns `{"path", "seq"}`. This includes deleting an existing tombstone, which does not increment seq (server I6).
 - **`412 conflict`:** the base doesn't match. Same body as for PUT.
