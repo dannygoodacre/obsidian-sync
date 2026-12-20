@@ -36,6 +36,13 @@ type CaseCollisionError struct {
 
 func (e *CaseCollisionError) Error() string { return "case collision with " + e.ExistingPath }
 
+// PathConflictError is returned when a live path would be both a file and a folder.
+type PathConflictError struct {
+	ExistingPath string
+}
+
+func (e *PathConflictError) Error() string { return "path conflict with " + e.ExistingPath }
+
 // Precondition contains exactly one of BaseHash or MustNotExist.
 type Precondition struct {
 	BaseHash     string // the current live hash must equal this
@@ -155,8 +162,9 @@ func (s *Store) applyMigration(ctx context.Context, n int, name string) error {
 }
 
 // Put writes data at path if pre holds.
-// Returns *ConflictError when the precondition fails, and *CaseCollisionError
-// when another live path differs only by case.
+// Returns *ConflictError when the precondition fails, *CaseCollisionError
+// when another live path differs only by case, and *PathConflictError when
+// the write would make a live path both a file and a folder.
 func (s *Store) Put(ctx context.Context, path, device string, data []byte, pre Precondition) (PutResult, error) {
 	sum := sha256.Sum256(data)
 	newHash := hex.EncodeToString(sum[:])
@@ -203,6 +211,15 @@ func (s *Store) Put(ctx context.Context, path, device string, data []byte, pre P
 		return PutResult{}, fmt.Errorf("put %s: case check: %w", path, err)
 	}
 
+	// No filesystem can hold a file and a folder with the same name (I9). After I7, so case_collision wins.
+	existingPath, err = folderConflict(ctx, tx, path)
+	if err != nil {
+		return PutResult{}, fmt.Errorf("put %s: folder check: %w", path, err)
+	}
+	if existingPath != "" {
+		return PutResult{}, &PathConflictError{ExistingPath: existingPath}
+	}
+
 	now := time.Now().Unix()
 
 	if _, err = tx.ExecContext(ctx, `INSERT INTO blobs (hash, data, size, touched) VALUES (?, ?, ?, ?) ON CONFLICT (hash) DO UPDATE SET touched = excluded.touched`, newHash, data, len(data), now); err != nil {
@@ -235,6 +252,39 @@ func (s *Store) Put(ctx context.Context, path, device string, data []byte, pre P
 	}
 
 	return PutResult{Path: path, Hash: newHash, Seq: seq}, nil
+}
+
+// folderConflict returns a live path that is a folder of path, or has path as a folder (I9), or "".
+// shortcut: COLLATE NOCASE folds ASCII only, as in I7; fold in Go if non-ASCII names collide.
+func folderConflict(ctx context.Context, tx *sql.Tx, path string) (string, error) {
+	var existing string
+
+	// A live file at any folder of path.
+	var folders []any
+	for i := range len(path) {
+		if path[i] == '/' {
+			folders = append(folders, path[:i])
+		}
+	}
+	if len(folders) > 0 {
+		err := tx.QueryRowContext(ctx,
+			`SELECT path FROM files WHERE path COLLATE NOCASE IN (?`+strings.Repeat(", ?", len(folders)-1)+`) AND hash IS NOT NULL LIMIT 1`,
+			folders...).Scan(&existing)
+		if !errors.Is(err, sql.ErrNoRows) {
+			return existing, err
+		}
+	}
+
+	// A live path under path + "/". A range on the NOCASE index rather than LIKE, so '%' and '_'
+	// stay literal; '0' is the byte after '/', and neither changes under case folding.
+	err := tx.QueryRowContext(ctx,
+		`SELECT path FROM files WHERE path COLLATE NOCASE >= ? AND path COLLATE NOCASE < ? AND hash IS NOT NULL
+		 ORDER BY path COLLATE NOCASE LIMIT 1`,
+		path+"/", path+"0").Scan(&existing)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", nil
+	}
+	return existing, err
 }
 
 // Delete tombstones path if baseHash matches. Returns the row's seq.

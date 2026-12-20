@@ -510,3 +510,102 @@ func TestGC_RetentionRestartsOnReplace(t *testing.T) { // I8
 		})
 	}
 }
+
+func TestPut_PathConflict(t *testing.T) { // I9
+	create := Precondition{MustNotExist: true}
+
+	tests := []struct{ name, existing, path string }{
+		{"file is a folder of the new path", "f.md", "f.md/g.md"},
+		{"file is a deeper folder of the new path", "a", "a/b/c.md"},
+		{"new path is a folder of a file", "f.md/g.md", "f.md"},
+		{"new path is a deeper folder of a file", "a/b/c.md", "a"},
+		{"file is a folder of the new path, other case", "F.md", "f.md/g.md"},
+		{"new path is a folder of a file, other case", "F.md/g.md", "f.md"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			s := newTestStore(t)
+			mustPut(t, s, tt.existing, "a", create)
+			before := metaSeq(t, s)
+
+			_, err := s.Put(context.Background(), tt.path, "test", []byte("b"), create)
+
+			var pc *PathConflictError
+			if !errors.As(err, &pc) || pc.ExistingPath != tt.existing {
+				t.Fatalf("Put %s err = %v, want *PathConflictError{ExistingPath: %s}", tt.path, err, tt.existing)
+			}
+			if got := metaSeq(t, s); got != before {
+				t.Errorf("seq = %d after rejected put, want %d", got, before)
+			}
+			if _, err := s.GetBlob(context.Background(), hashOf("b")); !errors.Is(err, ErrNotFound) {
+				t.Errorf("rejected put stored its blob: err = %v, want ErrNotFound", err)
+			}
+		})
+	}
+}
+
+// I9 forbids only a file and a folder with the same name, so none of these may be rejected.
+func TestPut_PathConflict_Allowed(t *testing.T) { // I9
+	create := Precondition{MustNotExist: true}
+
+	tests := []struct {
+		name     string
+		existing []string
+		path     string
+	}{
+		{"same folder", []string{"a/x.md"}, "a/y.md"},
+		{"string prefix, file first", []string{"f.md"}, "f.mdx"},
+		{"string prefix, longer file first", []string{"f.mdx"}, "f.md"},
+		{"string prefix of a folder name", []string{"a/b"}, "a/bc.md"},
+		{"folder name is a string prefix", []string{"a/bc.md"}, "a/b"},
+		// '_' and '%' are wildcards in LIKE but literal in a path.
+		{"underscore in the new path", []string{"ab/x.md"}, "a_"},
+		{"percent in the new path", []string{"abc/x.md"}, "a%"},
+		{"underscore in the live path", []string{"a_"}, "ab/x.md"},
+		{"percent in the live path", []string{"a%"}, "abc/x.md"},
+		{"path that sorts just after the folder", []string{"a0"}, "a"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			s := newTestStore(t)
+			for _, p := range tt.existing {
+				mustPut(t, s, p, "a", create)
+			}
+
+			mustPut(t, s, tt.path, "b", create)
+		})
+	}
+
+	// Tombstones never block, in either direction, as in I7.
+	for name, tt := range map[string]struct{ deleted, path string }{
+		"tombstoned file at a folder of the new path": {"f.md", "F.md/g.md"},
+		"tombstoned file under the new path":          {"f.md/g.md", "F.md"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			s := newTestStore(t)
+			mustPut(t, s, tt.deleted, "a", create)
+			if _, err := s.Delete(context.Background(), tt.deleted, "test", hashOf("a")); err != nil {
+				t.Fatalf("Delete: %v", err)
+			}
+
+			mustPut(t, s, tt.path, "b", create)
+		})
+	}
+}
+
+// A write can break I7 and I9 at once only if the data already breaks I9, as data written before
+// I9 existed can. case_collision still wins then.
+func TestPut_PathConflict_CaseCollisionFirst(t *testing.T) { // I9, I7
+	s := newTestStore(t)
+	mustPut(t, s, "F.md", "a", Precondition{MustNotExist: true})
+	if _, err := s.db.Exec(`INSERT INTO files (path, hash, seq, device, updated) SELECT 'f.md/g.md', hash, 99, device, updated FROM files`); err != nil {
+		t.Fatalf("seed row that breaks I9: %v", err)
+	}
+
+	_, err := s.Put(context.Background(), "f.md", "test", []byte("b"), Precondition{MustNotExist: true})
+
+	var cc *CaseCollisionError
+	if !errors.As(err, &cc) || cc.ExistingPath != "F.md" {
+		t.Errorf("err = %v, want *CaseCollisionError{ExistingPath: F.md}", err)
+	}
+}
