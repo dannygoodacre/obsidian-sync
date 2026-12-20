@@ -177,8 +177,10 @@ func (s *Store) Put(ctx context.Context, path, device string, data []byte, pre P
 	}
 
 	// Same content already stored: most likely a retry after a lost response,
-	// so succeed whatever the precondition says (I6).
-	if currentHash != nil && *currentHash == newHash {
+	// so succeed (I6). Not under If-None-Match: RFC 9110 gives a failed
+	// If-None-Match no 2xx, so a live file is a 412 and the client compares
+	// current_hash with its own hash (AT14).
+	if !pre.MustNotExist && currentHash != nil && *currentHash == newHash {
 		return PutResult{Path: path, Hash: newHash, Seq: currentSeq, Unchanged: true}, nil
 	}
 

@@ -189,14 +189,18 @@ func TestPut_IdempotentRetry(t *testing.T) { // AT4, I6
 	}
 }
 
-func TestPut_IdempotentRetry_Create(t *testing.T) { // I6
+func TestPut_IdempotentRetry_Create(t *testing.T) { // AT14, I6
 	s := newTestStore(t)
 	first := mustPut(t, s, "a.md", "v1", Precondition{MustNotExist: true})
 
-	retry := mustPut(t, s, "a.md", "v1", Precondition{MustNotExist: true})
+	_, err := s.Put(context.Background(), "a.md", "test", []byte("v1"), Precondition{MustNotExist: true})
 
-	if !retry.Unchanged || retry.Seq != first.Seq {
-		t.Errorf("retry = %+v, want Unchanged with seq %d", retry, first.Seq)
+	var ce *ConflictError
+	if !errors.As(err, &ce) {
+		t.Fatalf("Put = %v, want *ConflictError", err)
+	}
+	if ce.CurrentHash == nil || *ce.CurrentHash != first.Hash || ce.Seq != first.Seq {
+		t.Errorf("conflict = %+v, want current hash %s and seq %d", ce, first.Hash, first.Seq)
 	}
 	if got := metaSeq(t, s); got != first.Seq {
 		t.Errorf("meta.seq = %d, want %d", got, first.Seq)
