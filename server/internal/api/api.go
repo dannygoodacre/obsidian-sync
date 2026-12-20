@@ -4,8 +4,10 @@ package api
 import (
 	"crypto/subtle"
 	"encoding/json"
+	"log/slog"
 	"net/http"
 	"strings"
+	"time"
 
 	"obsidian-sync/internal/store"
 )
@@ -21,6 +23,7 @@ func New(st *store.Store, token string, maxBytes int64) *Server {
 }
 
 // Handler returns the HTTP routes. Everything under /v1/ requires the bearer token; /healthz does not.
+// The request log wraps everything, auth included, so 401s and the router's own errors are logged too (AT16).
 func (s *Server) Handler() http.Handler {
 	v1 := http.NewServeMux()
 	v1.HandleFunc("GET /v1/changes", s.handleChanges)
@@ -31,7 +34,78 @@ func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", s.handleHealthz)
 	mux.Handle("/v1/", s.requireAuth(routerErrors(v1)))
-	return routerErrors(mux)
+	return logRequests(routerErrors(mux))
+}
+
+// logRequests writes one Info line per request (AT16). It logs only the method, path, status,
+// duration and device ID: never headers such as Authorization, the query string or the body, so
+// the token can't leak into the journal.
+func logRequests(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		start := time.Now()
+		sw := &statusWriter{ResponseWriter: w}
+		panicked := true
+		// Deferred, so a handler that panics still gets its line; net/http then answers it with a 500.
+		defer func() {
+			status := sw.status
+			if status == 0 { // the handler wrote nothing, so net/http sends 200
+				status = http.StatusOK
+				if panicked {
+					status = http.StatusInternalServerError
+				}
+			}
+			attrs := []any{
+				"method", r.Method,
+				"path", r.URL.Path,
+				"status", status,
+				"duration_ms", float64(time.Since(start).Microseconds()) / 1000, // most requests take under 1 ms
+			}
+			// Only a valid ID: the header is unauthenticated, so an invalid one could be megabytes long.
+			if id, ok := deviceID(r); ok {
+				attrs = append(attrs, "device", id)
+			}
+			slog.Info("request", attrs...)
+		}()
+		next.ServeHTTP(sw, r)
+		panicked = false
+	})
+}
+
+// statusWriter records the status the handler sends, for the request log.
+type statusWriter struct {
+	http.ResponseWriter
+	status int
+}
+
+func (w *statusWriter) WriteHeader(status int) {
+	if w.status < 200 { // a 1xx is not the final status; later calls are ignored by net/http
+		w.status = status
+	}
+	w.ResponseWriter.WriteHeader(status)
+}
+
+// Write without WriteHeader sends an implicit 200.
+func (w *statusWriter) Write(b []byte) (int, error) {
+	if w.status < 200 {
+		w.status = http.StatusOK
+	}
+	return w.ResponseWriter.Write(b)
+}
+
+// Unwrap lets http.ResponseController reach the real writer, for Flush and deadlines.
+func (w *statusWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
+
+// realWriter returns the writer net/http created. http.MaxBytesReader needs it: only that writer
+// can tell the server to close the connection after a 413 instead of reading the rest of an
+// oversized body, and a wrapper can't forward that unexported hook.
+func realWriter(w http.ResponseWriter) http.ResponseWriter {
+	for {
+		u, ok := w.(interface{ Unwrap() http.ResponseWriter })
+		if !ok {
+			return w
+		}
+		w = u.Unwrap()
+	}
 }
 
 // routerErrors gives the mux's own 404 and 405 the JSON error body. ServeMux has no hook for them,
