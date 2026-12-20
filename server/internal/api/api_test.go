@@ -7,6 +7,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"io"
 	"log"
 	"net"
@@ -192,8 +193,110 @@ func TestChanges_HTTP(t *testing.T) {
 	}
 }
 
+// AT9: paging with a small limit, a tombstone inside a page, and a since past the latest seq.
+func TestChanges_HTTP_Paging(t *testing.T) { // AT9
+	srv := newTestServer(t)
+	// The feed has one row per path, at that path's latest seq. After these writes it is
+	// a.md 1, c.md 3, d.md 4, b.md 5 (a tombstone), e.md 6.
+	put(t, srv, "a.md", "one", "If-None-Match", "*")   // seq 1
+	put(t, srv, "b.md", "two", "If-None-Match", "*")   // seq 2, superseded by the delete
+	put(t, srv, "c.md", "three", "If-None-Match", "*") // seq 3
+	put(t, srv, "d.md", "four", "If-None-Match", "*")  // seq 4
+	del(t, srv, "b.md", hashOf("two"))                 // seq 5, a tombstone
+	put(t, srv, "e.md", "five", "If-None-Match", "*")  // seq 6
+
+	type row struct {
+		Path string  `json:"path"`
+		Hash *string `json:"hash"`
+		Seq  int64   `json:"seq"`
+	}
+	type page struct {
+		Changes []row `json:"changes"`
+		Next    int64 `json:"next"`
+		More    bool  `json:"more"`
+	}
+
+	// Each page starts from the previous page's next, so every row is returned once.
+	pages := []struct {
+		since int64
+		seqs  []int64
+		next  int64
+		more  bool
+	}{
+		{0, []int64{1, 3}, 3, true},
+		{3, []int64{4, 5}, 5, true},
+		{5, []int64{6}, 6, false},
+	}
+	var since int64
+	var all []row
+	for _, want := range pages {
+		if since != want.since {
+			t.Fatalf("test bug: since %d, want %d", since, want.since)
+		}
+		resp, body := call(t, srv, "GET", fmt.Sprintf("/v1/changes?since=%d&limit=2", since), "")
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("since %d: %d %s, want 200", since, resp.StatusCode, body)
+		}
+		var got page
+		if err := json.Unmarshal([]byte(body), &got); err != nil {
+			t.Fatalf("since %d: body %s: %v", since, body, err)
+		}
+		if len(got.Changes) != len(want.seqs) {
+			t.Fatalf("since %d: %d rows, want %d (body %s)", since, len(got.Changes), len(want.seqs), body)
+		}
+		for i, c := range got.Changes {
+			if c.Seq != want.seqs[i] {
+				t.Errorf("since %d: row %d seq %d, want %d", since, i, c.Seq, want.seqs[i])
+			}
+		}
+		if got.Next != want.next || got.More != want.more {
+			t.Errorf("since %d: next %d more %v, want next %d more %v", since, got.Next, got.More, want.next, want.more)
+		}
+		all = append(all, got.Changes...)
+		since = got.Next
+	}
+
+	if len(all) != 5 {
+		t.Fatalf("paged %d rows, want 5", len(all))
+	}
+	if want := (row{Path: "b.md", Hash: nil, Seq: 5}); all[3] != want {
+		t.Errorf("row 4 = %+v, want the tombstone %+v", all[3], want)
+	}
+
+	// A since at or past the latest seq returns nothing, and next stays at since.
+	for _, s := range []int64{6, 99} {
+		resp, body := call(t, srv, "GET", fmt.Sprintf("/v1/changes?since=%d&limit=2", s), "")
+		if want := fmt.Sprintf(`{"changes":[],"next":%d,"more":false}`, s) + "\n"; resp.StatusCode != http.StatusOK || body != want {
+			t.Errorf("since %d: %d %s, want 200 %s", s, resp.StatusCode, body, want)
+		}
+	}
+}
+
 func TestGetBlob_HTTP(t *testing.T) {
-	t.Skip("TODO(#6): after a PUT, GET /v1/blobs/{hash} -> 200 + bytes + ETag; unknown hash -> 404 not_found")
+	srv := newTestServer(t)
+	put(t, srv, "a.md", "one", "If-None-Match", "*")
+	put(t, srv, "a.md", "two", "If-Match", quote(hashOf("one")))
+
+	// "two" is the current content; "one" is no longer current but its blob is still served until GC removes it.
+	for _, content := range []string{"two", "one"} {
+		resp, body := call(t, srv, "GET", "/v1/blobs/"+hashOf(content), "")
+		if resp.StatusCode != http.StatusOK || body != content {
+			t.Errorf("blob of %q: %d %q, want 200 with the same bytes", content, resp.StatusCode, body)
+		}
+		if got := resp.Header.Get("ETag"); got != quote(hashOf(content)) {
+			t.Errorf("blob of %q: ETag %s, want %s", content, got, quote(hashOf(content)))
+		}
+		if got, want := resp.Header.Get("Cache-Control"), "private, max-age=31536000, immutable"; got != want {
+			t.Errorf("blob of %q: Cache-Control %q, want %q", content, got, want)
+		}
+	}
+
+	// Neither a well-formed hash nor a malformed one may match a blob, and neither may write.
+	before := feed(t, srv)
+	for _, hash := range []string{hashOf("never stored"), "xyz"} {
+		resp, body := call(t, srv, "GET", "/v1/blobs/"+hash, "")
+		wantError(t, srv, before, resp, body, http.StatusNotFound, "not_found")
+	}
 }
 
 func TestPut_HTTP_CreateUpdate(t *testing.T) { // AT1, AT2, I1
