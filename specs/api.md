@@ -82,8 +82,8 @@ A precondition header that is present but empty, or sent more than once, is malf
 |---|---|---|
 | Created (`If-None-Match: *`, including over a tombstone) | `201` | `{"path", "hash", "seq"}` + `ETag` |
 | Updated (`If-Match`) | `200` | same as above |
-| Same content already there (idempotent retry) | `200` | same as above, seq unchanged |
-| Precondition failed | `412` | `{"error":"conflict","message":<text>,"current_hash":<hash or null>,"seq":<n>}` |
+| Same content already there, under `If-Match` (idempotent retry) | `200` | same as above, seq unchanged |
+| Precondition failed, including `If-None-Match: *` on a live file even with identical content | `412` | `{"error":"conflict","message":<text>,"current_hash":<hash or null>,"seq":<n>}` |
 | No precondition header | `428` | `precondition_required` |
 | Both `If-Match` and `If-None-Match`, or a malformed value | `400` | `bad_request` |
 | Case collision | `409` | `case_collision`, plus `"existing_path"` |
@@ -99,7 +99,7 @@ In a `412` body, `seq` is the row's seq. If the path has never existed there is 
 
 **Incomplete body:** if reading the body fails for any reason other than size (a dropped connection, malformed chunked encoding), nothing is stored and the response is `400 bad_request`. It's a client or network fault, so it isn't logged as a server error.
 
-**Idempotent retry:** a PUT whose body hash equals the current hash returns `200` with the current seq, whatever the preconditions (even the retry of a create whose `201` was lost), so clients can retry safely after a lost response (server I6).
+**Idempotent retry:** a PUT with `If-Match` whose body hash equals the current hash returns `200` with the current seq, so clients can retry safely after a lost response (server I6, AT4). Under `If-None-Match: *` a live file is always `412`, even with identical content, because RFC 9110 allows no `2xx` for a failed `If-None-Match` (AT14). **Client rule:** a `412` whose `current_hash` equals the hash of the content the client sent means the write already happened (for example a create whose `201` was lost), so treat it as success.
 
 **Case collision:** no two live paths may be equal case-insensitively, because iOS filesystems are case-insensitive (server I7, including its known limit).
 
@@ -111,7 +111,7 @@ In a `412` body, `seq` is the row's seq. If the path has never existed there is 
 - **`412 conflict`:** the base doesn't match. Same body as for PUT.
 - **`404 not_found`:** the path never existed.
 
-**Known limit (MVP):** `If-Match` compares content, not versions. If a delete's response is lost and another device recreates the file with identical content before the retry, the retry deletes the recreated file. The content stays in blob storage until GC removes it.
+**Known limit (MVP):** `If-Match` compares content, not versions. If a delete's response is lost and another device recreates the file with identical content before the retry, the retry deletes the recreated file. The same gap exists if another device edits the file back to earlier content: after `H1 → H2 → H1`, a stale DELETE with `If-Match: "H1"` succeeds. In both cases the content stays in blob storage until GC removes it.
 
 ### GET /healthz
 

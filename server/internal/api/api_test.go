@@ -310,11 +310,6 @@ func TestPut_HTTP_CreateUpdate(t *testing.T) { // AT1, AT2, I1
 		t.Errorf("feed after create = %s, want %s", got, want)
 	}
 
-	// I6: the retry of a create whose 201 was lost is a 200 with the same seq.
-	if retry := put(t, srv, http.StatusOK, "a.md", "one", "If-None-Match", "*"); retry != created {
-		t.Errorf("create retry = %+v, want %+v", retry, created)
-	}
-
 	updated := put(t, srv, http.StatusOK, "a.md", "two", "If-Match", quote(created.Hash))
 	if want := (putBody{Path: "a.md", Hash: hashOf("two"), Seq: 2}); updated != want {
 		t.Errorf("update = %+v, want %+v", updated, want)
@@ -354,17 +349,27 @@ func TestPut_HTTP_IdempotentRetry(t *testing.T) { // AT4, I6
 	want := put(t, srv, http.StatusOK, "a.md", "two", "If-Match", quote(hashOf("one")))
 	before := feed(t, srv)
 
-	for _, pre := range [][]string{{"If-Match", quote(hashOf("one"))}, {"If-None-Match", "*"}} {
-		if got := put(t, srv, http.StatusOK, "a.md", "two", pre...); got != want {
-			t.Errorf("retry with %v = %+v, want %+v", pre, got, want)
-		}
+	if got := put(t, srv, http.StatusOK, "a.md", "two", "If-Match", quote(hashOf("one"))); got != want {
+		t.Errorf("retry = %+v, want %+v", got, want)
 	}
 	if after := feed(t, srv); after != before {
 		t.Errorf("retry changed the feed:\nbefore %safter  %s", before, after)
 	}
 }
 
-func TestPut_HTTP_Recreate(t *testing.T) { // AT6, I5
+func TestPut_HTTP_CreateRetry(t *testing.T) { // AT14, I6
+	srv := newTestServer(t)
+	created := put(t, srv, http.StatusCreated, "a.md", "one", "If-None-Match", "*")
+	before := feed(t, srv)
+
+	resp, body := call(t, srv, "PUT", "/v1/files/a.md", "one", "If-None-Match", "*")
+	got := wantError(t, srv, before, resp, body, http.StatusPreconditionFailed, "conflict")
+	if got["current_hash"] != created.Hash || got["seq"] != float64(created.Seq) {
+		t.Errorf("body %s, want current_hash %s and seq %d", body, created.Hash, created.Seq)
+	}
+}
+
+func TestPut_HTTP_Recreate(t *testing.T) { // AT6, I5, AT14
 	srv, st := newTestServerAndStore(t)
 	put(t, srv, http.StatusCreated, "a.md", "one", "If-None-Match", "*")
 	if _, err := st.Delete(context.Background(), "a.md", "test", hashOf("one")); err != nil {

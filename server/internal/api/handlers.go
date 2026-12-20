@@ -156,9 +156,9 @@ func (s *Server) handlePut(w http.ResponseWriter, r *http.Request) {
 	}
 
 	w.Header().Set("ETag", `"`+result.Hash+`"`)
-	// I6: a retry is a 200 even for a create, so only a write that took a new seq under If-None-Match is a create.
+	// AT14: a create retry is a 412, so a successful If-None-Match write is always a create.
 	status := http.StatusOK
-	if pre.MustNotExist && !result.Unchanged {
+	if pre.MustNotExist {
 		status = http.StatusCreated
 	}
 	writeJSON(w, status, putBody{Path: result.Path, Hash: result.Hash, Seq: result.Seq})
