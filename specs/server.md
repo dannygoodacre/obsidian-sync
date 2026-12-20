@@ -100,6 +100,14 @@ Before changing any sync logic, ask: *what does a device that was offline see on
 
 **Validation.** If any variable is set but invalid, syncd refuses to start: it exits non-zero with a message naming the variable and the problem, and reports every problem at once. Zero or negative sizes and durations are invalid. An empty value counts as unset, so the default applies, except `SYNC_TOKEN`, which stays required. Errors and logs never include the token's value.
 
+### Logging
+
+`log/slog` with the text handler, to stderr, which journald captures.
+
+- **Requests:** one line per request, at Info, written by middleware that wraps the whole server outside auth, so `401`s and the router's own `404`/`405`s are logged too. Fields: `method`, `path` (decoded, as the router sees it), `status` (an implicit `200` is logged as `200`), `duration_ms`, and `device` (the `X-Device-Id` header, only if it is a valid device ID, since the header is unauthenticated). A handler that panics is logged with status `500`. The middleware never changes a response.
+- **Never logged:** the `Authorization` header, the token, query strings or request and response bodies.
+- Startup, shutdown and GC are logged too.
+
 ## 7. Project layout
 
 Relative to `server/`:
@@ -147,6 +155,7 @@ Given / When / Then. Each becomes at least one Go test, which cites the test's I
 - **AT13. Path conflict:** given `f.md`, when a client does PUT `f.md/g.md` with `If-None-Match: *`, then the response is `409 path_conflict` with `existing_path: "f.md"` and seq is unchanged. Given `f.md/g.md`, a PUT of `f.md` gets the same with `existing_path: "f.md/g.md"`.
 - **AT14. Create retry:** given a live `a.md` at H1, when a client does PUT with the H1 content and `If-None-Match: *`, then the response is `412` with `current_hash: H1`, and seq is unchanged.
 - **AT15. Config:** given invalid values (`SYNC_MAX_BYTES=abc`, `0` or `-1`; `SYNC_BLOB_RETENTION=1d`, `0s` or `-1h`; `SYNC_SHUTDOWN_TIMEOUT=x`; no token; a 31-byte token; a token containing whitespace), syncd refuses to start with an error naming the variable. Given only a valid token, every other value is its default.
+- **AT16. Request log:** when a client makes a request, one log line records the method, path, status, duration and device ID, and the token never appears in the log. That includes a `401` with a wrong token.
 - **AT17. GC schedule:** GC runs once at start, then on every tick. A failing run is logged and doesn't stop later runs. After the context is cancelled, the loop returns and no further run starts.
 
 ## 10. Decisions log

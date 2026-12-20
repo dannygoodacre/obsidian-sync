@@ -125,7 +125,7 @@ func (s *Server) handlePut(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	data, err := io.ReadAll(http.MaxBytesReader(w, r.Body, s.maxBytes))
+	data, err := io.ReadAll(http.MaxBytesReader(realWriter(w), r.Body, s.maxBytes))
 	if _, ok := errors.AsType[*http.MaxBytesError](err); ok {
 		writeError(w, http.StatusRequestEntityTooLarge, "too_large", fmt.Sprintf("body is larger than %d bytes", s.maxBytes))
 		return

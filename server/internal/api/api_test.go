@@ -600,8 +600,12 @@ func TestPut_HTTP_IncompleteBody(t *testing.T) {
 				t.Fatalf("read body: %v", err)
 			}
 			wantError(t, srv, before, resp, string(body), http.StatusBadRequest, "bad_request")
-			if logs.Len() > 0 {
-				t.Errorf("logged %q, want nothing", logs)
+			// Only AT16 request lines (this one, and the feed reads in wantError): a client or
+			// network fault is not a server error, and nothing else may be logged.
+			for _, line := range strings.Split(strings.TrimSpace(logs.String()), "\n") {
+				if !strings.Contains(line, " INFO request ") {
+					t.Errorf("logged %q, want only request lines", line)
+				}
 			}
 		})
 	}
