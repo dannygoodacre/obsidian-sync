@@ -90,6 +90,20 @@ func put(t *testing.T, srv *httptest.Server, path, content string, headers ...st
 	return got
 }
 
+// del sends a DELETE that must succeed.
+func del(t *testing.T, srv *httptest.Server, path, baseHash string) deleteBody {
+	t.Helper()
+	resp, body := call(t, srv, "DELETE", "/v1/files/"+path, "", "If-Match", quote(baseHash))
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("DELETE %s: %d %s, want 200", path, resp.StatusCode, body)
+	}
+	var got deleteBody
+	if err := json.Unmarshal([]byte(body), &got); err != nil {
+		t.Fatalf("DELETE %s: body %s: %v", path, body, err)
+	}
+	return got
+}
+
 // feed returns the whole change feed. If it is the same before and after a request, the request
 // wrote nothing: every write takes a new seq (I1).
 func feed(t *testing.T, srv *httptest.Server) string {
@@ -465,6 +479,134 @@ func TestPut_HTTP_StoreError(t *testing.T) {
 	}
 }
 
-func TestDelete_HTTP(t *testing.T) {
-	t.Skip("TODO(#10): DELETE with matching If-Match -> 200; unknown path -> 404; stale -> 412")
+func TestDelete_HTTP(t *testing.T) { // AT5, I1, I5
+	srv := newTestServer(t)
+	put(t, srv, "a.md", "one", "If-None-Match", "*")
+	put(t, srv, "a.md", "two", "If-Match", quote(hashOf("one")))
+
+	if got, want := del(t, srv, "a.md", hashOf("two")), (deleteBody{Path: "a.md", Seq: 3}); got != want {
+		t.Errorf("delete = %+v, want %+v", got, want)
+	}
+	if got, want := feed(t, srv), `{"changes":[{"path":"a.md","hash":null,"seq":3}],"next":3,"more":false}`+"\n"; got != want {
+		t.Errorf("feed = %s, want %s", got, want)
+	}
+}
+
+// A stale delete must leave the newer content live.
+func TestDelete_HTTP_Conflict(t *testing.T) {
+	srv := newTestServer(t)
+	put(t, srv, "a.md", "one", "If-None-Match", "*")
+	put(t, srv, "a.md", "two", "If-Match", quote(hashOf("one")))
+	before := feed(t, srv)
+
+	resp, body := call(t, srv, "DELETE", "/v1/files/a.md", "", "If-Match", quote(hashOf("one")))
+	got := wantError(t, srv, before, resp, body, http.StatusPreconditionFailed, "conflict")
+	if got["current_hash"] != hashOf("two") || got["seq"] != 2.0 {
+		t.Errorf("body %s, want current_hash %s and seq 2", body, hashOf("two"))
+	}
+}
+
+func TestDelete_HTTP_NotFound(t *testing.T) {
+	srv := newTestServer(t)
+	hash := put(t, srv, "Note.md", "one", "If-None-Match", "*").Hash
+	before := feed(t, srv)
+
+	// note.md never existed, even though Note.md does: paths are only compared case-insensitively on PUT (I7).
+	for _, path := range []string{"unknown.md", "note.md"} {
+		t.Run(path, func(t *testing.T) {
+			resp, body := call(t, srv, "DELETE", "/v1/files/"+path, "", "If-Match", quote(hash))
+			wantError(t, srv, before, resp, body, http.StatusNotFound, "not_found")
+		})
+	}
+}
+
+func TestDelete_HTTP_Tombstone(t *testing.T) { // I6
+	srv := newTestServer(t)
+	put(t, srv, "a.md", "one", "If-None-Match", "*")
+	want := del(t, srv, "a.md", hashOf("one"))
+	put(t, srv, "b.md", "two", "If-None-Match", "*") // so the tombstone's seq is not the latest one
+	before := feed(t, srv)
+
+	for _, base := range []string{"one", "never stored"} {
+		if got := del(t, srv, "a.md", hashOf(base)); got != want {
+			t.Errorf("repeated delete with the hash of %q = %+v, want %+v", base, got, want)
+		}
+	}
+	if after := feed(t, srv); after != before {
+		t.Errorf("repeated delete changed the feed:\nbefore %safter  %s", before, after)
+	}
+}
+
+func TestDelete_HTTP_NFDPath(t *testing.T) { // AT8
+	srv := newTestServer(t)
+	const nfd, nfc = "cafe\u0301.md", "caf\u00e9.md"
+	put(t, srv, nfc, "one", "If-None-Match", "*")
+
+	if got := del(t, srv, nfd, hashOf("one")); got.Path != nfc {
+		t.Errorf("path = %+q, want %+q", got.Path, nfc)
+	}
+}
+
+func TestDelete_HTTP_CaseOnlyRename(t *testing.T) { // I7
+	srv := newTestServer(t)
+	put(t, srv, "Note.md", "one", "If-None-Match", "*")
+	del(t, srv, "Note.md", hashOf("one"))
+	put(t, srv, "note.md", "one", "If-None-Match", "*")
+
+	want := `{"changes":[{"path":"Note.md","hash":null,"seq":2},{"path":"note.md","hash":"` + hashOf("one") + `","seq":3}],"next":3,"more":false}` + "\n"
+	if got := feed(t, srv); got != want {
+		t.Errorf("feed = %s, want %s", got, want)
+	}
+}
+
+// The "first"/"then" requests also fail every later check, so any swap of two neighbouring checks changes a result.
+// The others have a single fault, so skipping the check for it changes the result.
+func TestDelete_HTTP_Validation(t *testing.T) { // AT11, AT12
+	srv := newTestServer(t)
+	hash := quote(put(t, srv, "a.md", "one", "If-None-Match", "*").Hash)
+	before := feed(t, srv)
+
+	tests := []struct {
+		name, path string
+		headers    []string
+		status     int
+		code       string
+	}{
+		{"auth first", ".bad.md", []string{"Authorization", "", "X-Device-Id", ""}, 401, "unauthorized"},
+		{"then path", ".bad.md", []string{"X-Device-Id", ""}, 400, "invalid_path"},
+		{"then device", "a.md", []string{"X-Device-Id", ""}, 400, "bad_request"},
+		{"then precondition missing", "unknown.md", nil, 428, "precondition_required"},
+		{"then precondition malformed", "unknown.md", []string{"If-Match", "x"}, 400, "bad_request"},
+
+		{"no token", "a.md", []string{"If-Match", hash, "Authorization", ""}, 401, "unauthorized"},
+		{"encoded dot segment", "%2E%2E/a.md", []string{"If-Match", hash}, 400, "invalid_path"},
+		{"no path", "", []string{"If-Match", hash}, 400, "invalid_path"},
+		{"no device", "a.md", []string{"If-Match", hash, "X-Device-Id", ""}, 400, "bad_request"},
+		{"invalid device", "a.md", []string{"If-Match", hash, "X-Device-Id", "my phone"}, 400, "bad_request"},
+		{"no precondition", "a.md", nil, 428, "precondition_required"},
+		{"unquoted If-Match", "a.md", []string{"If-Match", strings.Trim(hash, `"`)}, 400, "bad_request"},
+		{"If-Match *", "a.md", []string{"If-Match", "*"}, 400, "bad_request"},
+		{"If-None-Match", "a.md", []string{"If-None-Match", "*"}, 400, "bad_request"},
+		{"both preconditions", "a.md", []string{"If-Match", hash, "If-None-Match", "*"}, 400, "bad_request"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			resp, body := call(t, srv, "DELETE", "/v1/files/"+tt.path, "", tt.headers...)
+			wantError(t, srv, before, resp, body, tt.status, tt.code)
+		})
+	}
+}
+
+func TestDelete_HTTP_StoreError(t *testing.T) {
+	srv, st := newTestServerAndStore(t)
+	logs := captureLog(t)
+	_ = st.Close() // every later store call fails
+
+	resp, body := call(t, srv, "DELETE", "/v1/files/a.md", "", "If-Match", quote(hashOf("one")))
+	if want := `{"error":"internal","message":"internal error"}` + "\n"; resp.StatusCode != http.StatusInternalServerError || body != want {
+		t.Errorf("got %d %s, want 500 %s", resp.StatusCode, body, want)
+	}
+	if !strings.Contains(logs.String(), "database is closed") {
+		t.Errorf("log %q does not contain the cause", logs)
+	}
 }

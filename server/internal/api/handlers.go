@@ -161,6 +161,43 @@ func (s *Server) handlePut(w http.ResponseWriter, r *http.Request) {
 
 // DELETE /v1/files/{path...}
 func (s *Server) handleDelete(w http.ResponseWriter, r *http.Request) {
-	// TODO(#10): implement.
-	notImplemented(w)
+	path, err := normalizePath(r.PathValue("path"))
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_path", err.Error())
+		return
+	}
+
+	device, ok := deviceID(r)
+	if !ok {
+		writeError(w, http.StatusBadRequest, "bad_request", "X-Device-Id must be 1 to 64 printable ASCII characters with no spaces")
+		return
+	}
+
+	baseHash, err := parseDeletePrecondition(r.Header)
+	if errors.Is(err, errPreconditionRequired) {
+		writeError(w, http.StatusPreconditionRequired, "precondition_required", "If-Match is required")
+		return
+	}
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "bad_request", err.Error())
+		return
+	}
+
+	seq, err := s.store.Delete(r.Context(), path, device, baseHash)
+	if errors.Is(err, store.ErrNotFound) {
+		writeError(w, http.StatusNotFound, "not_found", "not found")
+		return
+	}
+	// Another device changed the file since this client last saw it: deleting it would lose that edit.
+	if conflict, ok := errors.AsType[*store.ConflictError](err); ok {
+		writeConflict(w, conflict)
+		return
+	}
+	if err != nil {
+		slog.Error("delete", "path", path, "err", err)
+		writeError(w, http.StatusInternalServerError, "internal", "internal error")
+		return
+	}
+
+	writeJSON(w, http.StatusOK, deleteBody{Path: path, Seq: seq})
 }

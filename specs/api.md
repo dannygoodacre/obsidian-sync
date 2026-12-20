@@ -110,6 +110,8 @@ In a `412` body, `seq` is the row's seq. If the path has never existed there is 
 - **`412 conflict`:** the base doesn't match. Same body as for PUT.
 - **`404 not_found`:** the path never existed.
 
+**Known limit (MVP):** `If-Match` compares content, not versions. If a delete's response is lost and another device recreates the file with identical content before the retry, the retry deletes the recreated file. The content stays in blob storage until GC removes it.
+
 ### GET /healthz
 
 No auth. Returns `200` with the plain-text body `ok` if the DB answers. If it doesn't: `503 unavailable` (JSON error body). The response is never cached (`Cache-Control: no-store`).
