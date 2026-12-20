@@ -84,6 +84,7 @@ Before changing any sync logic, ask: *what does a device that was offline see on
 - **Blob GC:** runs every 24h from a `time.Ticker` goroutine, and once at startup:
   `DELETE FROM blobs WHERE touched < :cutoff AND hash NOT IN (SELECT hash FROM files WHERE hash IS NOT NULL)`
   with `cutoff = now - SYNC_BLOB_RETENTION`. Log the number of deleted rows.
+  The startup run happens in the background, so the server accepts requests straight away. A failed run is logged at Error and the loop carries on; GC never stops the server. The loop stops when its context is cancelled, and a run in progress finishes or aborts before the store is closed.
 - **Backups:** out of scope for the binary. Document in the README: `sqlite3 vault.db ".backup '/backups/vault-$(date +%F).db'"` from cron.
 
 ## 6. Configuration (env vars)
@@ -142,6 +143,7 @@ Given / When / Then. Each becomes at least one Go test, which cites the test's I
 - **AT12. Bad path:** when a client does PUT `%2E%2E/x.md` (an encoded `..`) or `.obsidian/app.json`, then the response is `400 invalid_path`. (A literal `../x.md` never reaches the handler; see api.md §3.)
 - **AT13. Path conflict:** given `f.md`, when a client does PUT `f.md/g.md` with `If-None-Match: *`, then the response is `409 path_conflict` with `existing_path: "f.md"` and seq is unchanged. Given `f.md/g.md`, a PUT of `f.md` gets the same with `existing_path: "f.md/g.md"`.
 - **AT14. Create retry:** given a live `a.md` at H1, when a client does PUT with the H1 content and `If-None-Match: *`, then the response is `412` with `current_hash: H1`, and seq is unchanged.
+- **AT17. GC schedule:** GC runs once at start, then on every tick. A failing run is logged and doesn't stop later runs. After the context is cancelled, the loop returns and no further run starts.
 
 ## 10. Decisions log
 
