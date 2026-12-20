@@ -93,9 +93,12 @@ Before changing any sync logic, ask: *what does a device that was offline see on
 |---|---|---|
 | `SYNC_ADDR` | `127.0.0.1:8080` | Listen address |
 | `SYNC_DB` | `./vault.db` | SQLite file path |
-| `SYNC_TOKEN` | none (required) | Refuse to start if empty or under 32 chars |
+| `SYNC_TOKEN` | none (required) | Refuse to start if empty, under 32 bytes, or containing whitespace |
 | `SYNC_MAX_BYTES` | `52428800` (50 MiB) | Max upload size |
 | `SYNC_BLOB_RETENTION` | `720h` | `time.ParseDuration` format |
+| `SYNC_SHUTDOWN_TIMEOUT` | `10s` | `time.ParseDuration` format. How long shutdown waits for in-flight requests |
+
+**Validation.** If any variable is set but invalid, syncd refuses to start: it exits non-zero with a message naming the variable and the problem, and reports every problem at once. Zero or negative sizes and durations are invalid. An empty value counts as unset, so the default applies, except `SYNC_TOKEN`, which stays required. Errors and logs never include the token's value.
 
 ## 7. Project layout
 
@@ -143,6 +146,7 @@ Given / When / Then. Each becomes at least one Go test, which cites the test's I
 - **AT12. Bad path:** when a client does PUT `%2E%2E/x.md` (an encoded `..`) or `.obsidian/app.json`, then the response is `400 invalid_path`. (A literal `../x.md` never reaches the handler; see api.md §3.)
 - **AT13. Path conflict:** given `f.md`, when a client does PUT `f.md/g.md` with `If-None-Match: *`, then the response is `409 path_conflict` with `existing_path: "f.md"` and seq is unchanged. Given `f.md/g.md`, a PUT of `f.md` gets the same with `existing_path: "f.md/g.md"`.
 - **AT14. Create retry:** given a live `a.md` at H1, when a client does PUT with the H1 content and `If-None-Match: *`, then the response is `412` with `current_hash: H1`, and seq is unchanged.
+- **AT15. Config:** given invalid values (`SYNC_MAX_BYTES=abc`, `0` or `-1`; `SYNC_BLOB_RETENTION=1d`, `0s` or `-1h`; `SYNC_SHUTDOWN_TIMEOUT=x`; no token; a 31-byte token; a token containing whitespace), syncd refuses to start with an error naming the variable. Given only a valid token, every other value is its default.
 - **AT17. GC schedule:** GC runs once at start, then on every tick. A failing run is logged and doesn't stop later runs. After the context is cancelled, the loop returns and no further run starts.
 
 ## 10. Decisions log
