@@ -7,14 +7,15 @@ import (
 )
 
 func TestNormalizePath(t *testing.T) {
-	t.Skip("TODO(#7): normalizePath is not implemented yet")
-
 	valid := []struct{ in, want string }{
 		{"a.md", "a.md"},
 		{"daily/2026-12-17.md", "daily/2026-12-17.md"},
 		{"notes/with space.md", "notes/with space.md"},
 		{"cafe\u0301.md", "caf\u00e9.md"}, // NFD é (e + combining accent) -> NFC é
 		{"a..b.md", "a..b.md"},            // dots inside a name are fine
+		{strings.Repeat("a", 1024), strings.Repeat("a", 1024)},
+		// 1536 bytes as NFD, 1024 as NFC: the limit applies after normalising.
+		{strings.Repeat("e\u0301", 512), strings.Repeat("\u00e9", 512)},
 	}
 	for _, tt := range valid {
 		got, err := normalizePath(tt.in)
@@ -29,12 +30,13 @@ func TestNormalizePath(t *testing.T) {
 		"a//b.md",
 		"a/",
 		"./a.md",
-		"../x.md",
+		"../x.md", // AT12: an encoded ".." (%2E%2E) reaches the handler decoded
 		"a/../b.md",
 		".obsidian/app.json",
 		"notes/.hidden.md",
 		`a\b.md`,
 		"a\x00.md",
+		"\xff.md",
 		strings.Repeat("a", 1025),
 	}
 	for _, in := range invalid {
