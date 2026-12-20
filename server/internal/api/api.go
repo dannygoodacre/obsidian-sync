@@ -30,8 +30,50 @@ func (s *Server) Handler() http.Handler {
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", s.handleHealthz)
-	mux.Handle("/v1/", s.requireAuth(v1))
-	return mux
+	mux.Handle("/v1/", s.requireAuth(routerErrors(v1)))
+	return routerErrors(mux)
+}
+
+// routerErrors gives the mux's own 404 and 405 the JSON error body. ServeMux has no hook for them,
+// and a catch-all "/" pattern would turn every 405 into a 404. Only requests that match no pattern
+// get the rewriting writer, so handler-written responses are never touched.
+func routerErrors(mux *http.ServeMux) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// ServeHTTP, not the handler Handler returns: it also runs the mux's own checks, such as "GET *".
+		if _, pattern := mux.Handler(r); pattern == "" {
+			mux.ServeHTTP(&routerErrorWriter{ResponseWriter: w}, r)
+			return
+		}
+		mux.ServeHTTP(w, r)
+	})
+}
+
+// routerErrorWriter replaces a 404 or 405 with the JSON error body, keeping headers such as Allow.
+// Other statuses pass through: the mux also answers unmatched paths with redirects (dot segments, //).
+type routerErrorWriter struct {
+	http.ResponseWriter
+	replaced bool
+}
+
+func (w *routerErrorWriter) WriteHeader(status int) {
+	switch status {
+	case http.StatusNotFound:
+		writeError(w.ResponseWriter, status, "not_found", "not found")
+	case http.StatusMethodNotAllowed:
+		writeError(w.ResponseWriter, status, "method_not_allowed", "method not allowed")
+	default:
+		w.ResponseWriter.WriteHeader(status)
+		return
+	}
+	w.replaced = true
+}
+
+// Write drops the mux's plain-text body once the JSON body has been written.
+func (w *routerErrorWriter) Write(b []byte) (int, error) {
+	if w.replaced {
+		return len(b), nil
+	}
+	return w.ResponseWriter.Write(b)
 }
 
 // requireAuth rejects requests that don't carry the bearer token.
