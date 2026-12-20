@@ -423,3 +423,86 @@ func TestInvariant_BlobHashMatchesData(t *testing.T) { // I4
 		t.Errorf("blob count = %d, want 2 (v1 shared by a.md and b.md)", n)
 	}
 }
+
+func TestPut_CaseCollision(t *testing.T) { // AT7, I7
+	create := Precondition{MustNotExist: true}
+
+	t.Run("live path collides", func(t *testing.T) {
+		s := newTestStore(t)
+		mustPut(t, s, "Note.md", "a", create)
+		before := metaSeq(t, s)
+
+		_, err := s.Put(context.Background(), "note.md", "test", []byte("b"), create)
+
+		var cc *CaseCollisionError
+		if !errors.As(err, &cc) || cc.ExistingPath != "Note.md" {
+			t.Fatalf("Put note.md err = %v, want *CaseCollisionError{ExistingPath: Note.md}", err)
+		}
+		if got := metaSeq(t, s); got != before {
+			t.Errorf("seq = %d after rejected put, want %d", got, before)
+		}
+	})
+
+	t.Run("tombstone does not collide", func(t *testing.T) {
+		s := newTestStore(t)
+		mustPut(t, s, "Note.md", "a", create)
+		if _, err := s.Delete(context.Background(), "Note.md", "test", hashOf("a")); err != nil {
+			t.Fatalf("Delete: %v", err)
+		}
+
+		mustPut(t, s, "note.md", "b", create)
+	})
+
+	// A case-only rename is DELETE first, then PUT (api.md Renames).
+	t.Run("case-only rename", func(t *testing.T) {
+		s := newTestStore(t)
+		mustPut(t, s, "Note.md", "a", create)
+		if _, err := s.Delete(context.Background(), "Note.md", "test", hashOf("a")); err != nil {
+			t.Fatalf("Delete: %v", err)
+		}
+
+		mustPut(t, s, "note.md", "a", create)
+	})
+}
+
+// I3 holds only while one connection serialises writers; a second connection would let seq n+1 commit first.
+func TestOpen_SingleConnection(t *testing.T) { // I3
+	s := newTestStore(t)
+
+	if got := s.db.Stats().MaxOpenConnections; got != 1 {
+		t.Errorf("MaxOpenConnections = %d, want 1", got)
+	}
+}
+
+// Backdating the blob first means only the touch in Put/Delete can save it from GC (I8).
+func TestGC_RetentionRestartsOnReplace(t *testing.T) { // I8
+	ctx := context.Background()
+	cutoff := func() time.Time { return time.Now().Add(-30 * 24 * time.Hour) }
+
+	for name, replace := range map[string]func(t *testing.T, s *Store){
+		"overwrite": func(t *testing.T, s *Store) { mustPut(t, s, "a.md", "new", Precondition{BaseHash: hashOf("old")}) },
+		"delete": func(t *testing.T, s *Store) {
+			if _, err := s.Delete(ctx, "a.md", "test", hashOf("old")); err != nil {
+				t.Fatalf("Delete: %v", err)
+			}
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			s := newTestStore(t)
+			mustPut(t, s, "a.md", "old", Precondition{MustNotExist: true})
+			if _, err := s.db.ExecContext(ctx, "UPDATE blobs SET touched = ? WHERE hash = ?", cutoff().Add(-24*time.Hour).Unix(), hashOf("old")); err != nil {
+				t.Fatalf("backdate: %v", err)
+			}
+
+			replace(t, s)
+
+			if _, err := s.GC(ctx, cutoff()); err != nil {
+				t.Fatalf("GC: %v", err)
+			}
+			got, err := s.GetBlob(ctx, hashOf("old"))
+			if err != nil || string(got) != "old" {
+				t.Errorf("GetBlob(old) = %q, %v; want old content kept", got, err)
+			}
+		})
+	}
+}
