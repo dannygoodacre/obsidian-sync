@@ -250,6 +250,11 @@ func TestRun_TimeoutWaitsForHandlerInStore(t *testing.T) { // AT18
 	// Locked only after the startup GC, so the PUT is the only thing held in the store.
 	waitFor(t, "startup GC", func() bool { return strings.Contains(s.log.String(), `msg="blob gc"`) })
 	release := lockDB(t, db)
+	returned, resume := make(chan struct{}), make(chan struct{})
+	var letGo sync.Once
+	handlerReturned = func() { close(returned); <-resume }
+	// Runs before startSyncd's cleanups; on success run has already returned.
+	t.Cleanup(func() { letGo.Do(func() { close(resume) }); handlerReturned = nil })
 	pw, put := startPut(t, s, "a.md", "hello world")
 	if _, err := io.WriteString(pw, "hello world"[len("hello world")/2:]); err != nil {
 		t.Fatal(err)
@@ -261,15 +266,22 @@ func TestRun_TimeoutWaitsForHandlerInStore(t *testing.T) { // AT18
 	// Well inside the store's 5s busy_timeout, which would otherwise end the wait by itself:
 	// only cancelling the request's context gets the handler out of the store this soon.
 	select {
-	case c := <-s.code:
-		if c != 1 {
-			t.Errorf("exit code %d, want 1", c)
-		}
+	case <-returned:
 	case <-time.After(2 * time.Second):
 		t.Fatalf("run did not cut off the write held in the store:\n%s", s.log)
 	}
-	if stackHas("store.(*Store).Put") {
-		t.Error("run returned while a handler was still in the store")
+	// The handler is now held by the hook, still counted as running. run must reach the gate's
+	// wait rather than return; only then is the handler let go.
+	for !stackHas("syncd.(*gate).close") {
+		select {
+		case <-s.code:
+			t.Fatal("run returned while a handler was still running")
+		case <-time.After(time.Millisecond):
+		}
+	}
+	letGo.Do(func() { close(resume) })
+	if c := s.exitCode(t); c != 1 {
+		t.Errorf("exit code %d, want 1", c)
 	}
 	release()
 	if err := <-put; err == nil {
@@ -339,6 +351,28 @@ func TestRun_StartupStop(t *testing.T) { // AT18
 				t.Errorf("no shutting down line:\n%s", log.String())
 			}
 		})
+	}
+}
+
+func TestGate_CloseWaitsForRunningHandler(t *testing.T) { // AT18
+	var g gate
+	started, release := make(chan struct{}), make(chan struct{})
+	h := g.wrap(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { close(started); <-release }))
+	go h.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, "/healthz", nil))
+	<-started
+
+	closed := make(chan struct{})
+	go func() { g.close(); close(closed) }()
+	select {
+	case <-closed:
+		t.Fatal("close returned while a handler was running")
+	case <-time.After(50 * time.Millisecond): // a close that doesn't wait returns at once
+	}
+	close(release)
+	select {
+	case <-closed:
+	case <-time.After(deadline):
+		t.Fatal("close did not return after the handler did")
 	}
 }
 

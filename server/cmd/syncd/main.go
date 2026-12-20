@@ -151,8 +151,15 @@ func (g *gate) wrap(h http.Handler) http.Handler {
 		g.mu.RUnlock()
 		defer g.running.Done()
 		h.ServeHTTP(w, r)
+		if handlerReturned != nil {
+			handlerReturned()
+		}
 	})
 }
+
+// handlerReturned is a test hook, nil in production: it runs after the API handler returns but
+// before the gate stops counting it, so a test can hold a request there while shutdown runs.
+var handlerReturned func()
 
 // close turns away new requests and waits for running ones.
 func (g *gate) close() {
