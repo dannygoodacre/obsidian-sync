@@ -125,12 +125,12 @@ Each milestone ends with every acceptance test for it passing.
 
 Given / When / Then. Each becomes at least one Go test, which cites the test's ID. IDs are stable: never renumber or reuse one, and give a new test the next free number.
 
-- **AT1. Create:** given an empty DB, when a client does PUT `a.md` with `If-None-Match: *`, then the response is `200` with seq 1, and `/changes?since=0` returns `a.md`.
+- **AT1. Create:** given an empty DB, when a client does PUT `a.md` with `If-None-Match: *`, then the response is `201` with seq 1, and `/changes?since=0` returns `a.md`.
 - **AT2. Update:** given `a.md` at hash H1, when a client does PUT with `If-Match: "H1"` and new content, then the response is `200` with seq 2.
 - **AT3. Conflict:** given `a.md` at H2, when a client does PUT with `If-Match: "H1"`, then the response is `412` with `current_hash: H2` and seq is unchanged.
 - **AT4. Idempotent retry:** given `a.md` at H2, when a client does PUT with the H2 content and `If-Match: "H1"`, then the response is `200` and seq is unchanged.
 - **AT5. Delete:** given `a.md` at H2, when a client does DELETE with `If-Match: "H2"`, then `/changes` returns `a.md` with `hash: null`.
-- **AT6. Recreate:** given a tombstoned `a.md`, when a client does PUT with `If-None-Match: *`, then the response is `200`.
+- **AT6. Recreate:** given a tombstoned `a.md`, when a client does PUT with `If-None-Match: *`, then the response is `201`.
 - **AT7. Case collision:** given `Note.md`, when a client does PUT `note.md` with `If-None-Match: *`, then the response is `409 case_collision`.
 - **AT8. NFD path:** when a client does PUT with an NFD-encoded `café.md`, then the stored path is NFC, and a later PUT with the NFC form matches the same row.
 - **AT9. Paging:** given 1200 writes, when a client pages `/changes` with `limit=500`, then it gets 500, 500 and 200 rows, with `more` true, true, false.

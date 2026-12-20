@@ -74,12 +74,12 @@ func call(t *testing.T, srv *httptest.Server, method, path, body string, headers
 	return resp, string(b)
 }
 
-// put sends a PUT that must succeed, and checks the hash and ETag against the content.
-func put(t *testing.T, srv *httptest.Server, path, content string, headers ...string) putBody {
+// put sends a PUT that must return exactly wantStatus (201 for a create, 200 otherwise: I6), and checks the hash and ETag against the content.
+func put(t *testing.T, srv *httptest.Server, wantStatus int, path, content string, headers ...string) putBody {
 	t.Helper()
 	resp, body := call(t, srv, "PUT", "/v1/files/"+path, content, headers...)
-	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("PUT %s: %d %s, want 200", path, resp.StatusCode, body)
+	if resp.StatusCode != wantStatus {
+		t.Fatalf("PUT %s: %d %s, want %d", path, resp.StatusCode, body, wantStatus)
 	}
 	var got putBody
 	if err := json.Unmarshal([]byte(body), &got); err != nil {
@@ -198,12 +198,12 @@ func TestChanges_HTTP_Paging(t *testing.T) { // AT9
 	srv := newTestServer(t)
 	// The feed has one row per path, at that path's latest seq. After these writes it is
 	// a.md 1, c.md 3, d.md 4, b.md 5 (a tombstone), e.md 6.
-	put(t, srv, "a.md", "one", "If-None-Match", "*")   // seq 1
-	put(t, srv, "b.md", "two", "If-None-Match", "*")   // seq 2, superseded by the delete
-	put(t, srv, "c.md", "three", "If-None-Match", "*") // seq 3
-	put(t, srv, "d.md", "four", "If-None-Match", "*")  // seq 4
-	del(t, srv, "b.md", hashOf("two"))                 // seq 5, a tombstone
-	put(t, srv, "e.md", "five", "If-None-Match", "*")  // seq 6
+	put(t, srv, http.StatusCreated, "a.md", "one", "If-None-Match", "*")   // seq 1
+	put(t, srv, http.StatusCreated, "b.md", "two", "If-None-Match", "*")   // seq 2, superseded by the delete
+	put(t, srv, http.StatusCreated, "c.md", "three", "If-None-Match", "*") // seq 3
+	put(t, srv, http.StatusCreated, "d.md", "four", "If-None-Match", "*")  // seq 4
+	del(t, srv, "b.md", hashOf("two"))                                     // seq 5, a tombstone
+	put(t, srv, http.StatusCreated, "e.md", "five", "If-None-Match", "*")  // seq 6
 
 	type row struct {
 		Path string  `json:"path"`
@@ -274,8 +274,8 @@ func TestChanges_HTTP_Paging(t *testing.T) { // AT9
 
 func TestGetBlob_HTTP(t *testing.T) {
 	srv := newTestServer(t)
-	put(t, srv, "a.md", "one", "If-None-Match", "*")
-	put(t, srv, "a.md", "two", "If-Match", quote(hashOf("one")))
+	put(t, srv, http.StatusCreated, "a.md", "one", "If-None-Match", "*")
+	put(t, srv, http.StatusOK, "a.md", "two", "If-Match", quote(hashOf("one")))
 
 	// "two" is the current content; "one" is no longer current but its blob is still served until GC removes it.
 	for _, content := range []string{"two", "one"} {
@@ -302,7 +302,7 @@ func TestGetBlob_HTTP(t *testing.T) {
 func TestPut_HTTP_CreateUpdate(t *testing.T) { // AT1, AT2, I1
 	srv := newTestServer(t)
 
-	created := put(t, srv, "a.md", "one", "If-None-Match", "*")
+	created := put(t, srv, http.StatusCreated, "a.md", "one", "If-None-Match", "*")
 	if want := (putBody{Path: "a.md", Hash: hashOf("one"), Seq: 1}); created != want {
 		t.Errorf("create = %+v, want %+v", created, want)
 	}
@@ -310,7 +310,12 @@ func TestPut_HTTP_CreateUpdate(t *testing.T) { // AT1, AT2, I1
 		t.Errorf("feed after create = %s, want %s", got, want)
 	}
 
-	updated := put(t, srv, "a.md", "two", "If-Match", quote(created.Hash))
+	// I6: the retry of a create whose 201 was lost is a 200 with the same seq.
+	if retry := put(t, srv, http.StatusOK, "a.md", "one", "If-None-Match", "*"); retry != created {
+		t.Errorf("create retry = %+v, want %+v", retry, created)
+	}
+
+	updated := put(t, srv, http.StatusOK, "a.md", "two", "If-Match", quote(created.Hash))
 	if want := (putBody{Path: "a.md", Hash: hashOf("two"), Seq: 2}); updated != want {
 		t.Errorf("update = %+v, want %+v", updated, want)
 	}
@@ -318,8 +323,8 @@ func TestPut_HTTP_CreateUpdate(t *testing.T) { // AT1, AT2, I1
 
 func TestPut_HTTP_Conflict(t *testing.T) { // AT3
 	srv := newTestServer(t)
-	put(t, srv, "a.md", "one", "If-None-Match", "*")
-	put(t, srv, "a.md", "two", "If-Match", quote(hashOf("one")))
+	put(t, srv, http.StatusCreated, "a.md", "one", "If-None-Match", "*")
+	put(t, srv, http.StatusOK, "a.md", "two", "If-Match", quote(hashOf("one")))
 	before := feed(t, srv)
 
 	tests := []struct {
@@ -345,12 +350,12 @@ func TestPut_HTTP_Conflict(t *testing.T) { // AT3
 
 func TestPut_HTTP_IdempotentRetry(t *testing.T) { // AT4, I6
 	srv := newTestServer(t)
-	put(t, srv, "a.md", "one", "If-None-Match", "*")
-	want := put(t, srv, "a.md", "two", "If-Match", quote(hashOf("one")))
+	put(t, srv, http.StatusCreated, "a.md", "one", "If-None-Match", "*")
+	want := put(t, srv, http.StatusOK, "a.md", "two", "If-Match", quote(hashOf("one")))
 	before := feed(t, srv)
 
 	for _, pre := range [][]string{{"If-Match", quote(hashOf("one"))}, {"If-None-Match", "*"}} {
-		if got := put(t, srv, "a.md", "two", pre...); got != want {
+		if got := put(t, srv, http.StatusOK, "a.md", "two", pre...); got != want {
 			t.Errorf("retry with %v = %+v, want %+v", pre, got, want)
 		}
 	}
@@ -361,12 +366,12 @@ func TestPut_HTTP_IdempotentRetry(t *testing.T) { // AT4, I6
 
 func TestPut_HTTP_Recreate(t *testing.T) { // AT6, I5
 	srv, st := newTestServerAndStore(t)
-	put(t, srv, "a.md", "one", "If-None-Match", "*")
+	put(t, srv, http.StatusCreated, "a.md", "one", "If-None-Match", "*")
 	if _, err := st.Delete(context.Background(), "a.md", "test", hashOf("one")); err != nil {
 		t.Fatalf("Delete: %v", err)
 	}
 
-	if got := put(t, srv, "a.md", "one", "If-None-Match", "*"); got.Seq != 3 {
+	if got := put(t, srv, http.StatusCreated, "a.md", "one", "If-None-Match", "*"); got.Seq != 3 {
 		t.Errorf("recreate seq = %d, want 3", got.Seq)
 	}
 }
@@ -381,7 +386,7 @@ func TestPut_HTTP_PreconditionRequired(t *testing.T) {
 
 func TestPut_HTTP_BadPrecondition(t *testing.T) {
 	srv := newTestServer(t)
-	hash := put(t, srv, "a.md", "one", "If-None-Match", "*").Hash
+	hash := put(t, srv, http.StatusCreated, "a.md", "one", "If-None-Match", "*").Hash
 	before := feed(t, srv)
 
 	for _, headers := range [][]string{
@@ -416,13 +421,13 @@ func TestPut_HTTP_MissingDeviceID(t *testing.T) {
 	})
 
 	// Both ends of the allowed range, at the maximum length.
-	put(t, srv, "a.md", "one", "If-None-Match", "*", "X-Device-Id", "!"+strings.Repeat("~", 63))
+	put(t, srv, http.StatusCreated, "a.md", "one", "If-None-Match", "*", "X-Device-Id", "!"+strings.Repeat("~", 63))
 }
 
 func TestPut_HTTP_TooLarge(t *testing.T) {
 	srv := newTestServer(t)
 
-	put(t, srv, "max.md", strings.Repeat("x", 1024), "If-None-Match", "*") // exactly the cap is allowed
+	put(t, srv, http.StatusCreated, "max.md", strings.Repeat("x", 1024), "If-None-Match", "*") // exactly the cap is allowed
 	before := feed(t, srv)
 
 	resp, body := call(t, srv, "PUT", "/v1/files/over.md", strings.Repeat("x", 1025), "If-None-Match", "*")
@@ -432,7 +437,7 @@ func TestPut_HTTP_TooLarge(t *testing.T) {
 func TestPut_HTTP_EmptyBody(t *testing.T) {
 	srv := newTestServer(t)
 
-	got := put(t, srv, "empty.md", "", "If-None-Match", "*")
+	got := put(t, srv, http.StatusCreated, "empty.md", "", "If-None-Match", "*")
 	if want := "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"; got.Hash != want {
 		t.Errorf("hash = %s, want %s", got.Hash, want)
 	}
@@ -441,7 +446,7 @@ func TestPut_HTTP_EmptyBody(t *testing.T) {
 // A part of a file must never replace the whole file.
 func TestPut_HTTP_ContentRange(t *testing.T) {
 	srv := newTestServer(t)
-	hash := put(t, srv, "a.md", "the whole note", "If-None-Match", "*").Hash
+	hash := put(t, srv, http.StatusCreated, "a.md", "the whole note", "If-None-Match", "*").Hash
 	before := feed(t, srv)
 
 	resp, body := call(t, srv, "PUT", "/v1/files/a.md", "part", "If-Match", quote(hash), "Content-Range", "bytes 0-3/14")
@@ -451,7 +456,7 @@ func TestPut_HTTP_ContentRange(t *testing.T) {
 // A partly received body must never replace the stored file.
 func TestPut_HTTP_IncompleteBody(t *testing.T) {
 	srv := newTestServer(t)
-	hash := put(t, srv, "a.md", "the whole note", "If-None-Match", "*").Hash
+	hash := put(t, srv, http.StatusCreated, "a.md", "the whole note", "If-None-Match", "*").Hash
 	before := feed(t, srv)
 
 	for _, tt := range []struct{ name, framingAndBody string }{
@@ -513,7 +518,7 @@ func TestPut_HTTP_InvalidPath(t *testing.T) { // AT12
 
 func TestPut_HTTP_CaseCollision(t *testing.T) { // AT7, I7
 	srv := newTestServer(t)
-	put(t, srv, "Note.md", "one", "If-None-Match", "*")
+	put(t, srv, http.StatusCreated, "Note.md", "one", "If-None-Match", "*")
 	before := feed(t, srv)
 
 	resp, body := call(t, srv, "PUT", "/v1/files/note.md", "two", "If-None-Match", "*")
@@ -527,12 +532,12 @@ func TestPut_HTTP_NFDPath(t *testing.T) { // AT8
 	srv := newTestServer(t)
 	const nfd, nfc = "cafe\u0301.md", "caf\u00e9.md"
 
-	created := put(t, srv, nfd, "one", "If-None-Match", "*")
+	created := put(t, srv, http.StatusCreated, nfd, "one", "If-None-Match", "*")
 	if created.Path != nfc {
 		t.Errorf("path = %+q, want %+q", created.Path, nfc)
 	}
 
-	put(t, srv, nfc, "two", "If-Match", quote(created.Hash))
+	put(t, srv, http.StatusOK, nfc, "two", "If-Match", quote(created.Hash))
 	if got, want := feed(t, srv), `{"changes":[{"path":"`+nfc+`","hash":"`+hashOf("two")+`","seq":2}],"next":2,"more":false}`+"\n"; got != want {
 		t.Errorf("feed = %s, want one row: %s", got, want)
 	}
@@ -541,7 +546,7 @@ func TestPut_HTTP_NFDPath(t *testing.T) { // AT8
 // Each request also fails every later check, so any swap of two neighbouring checks changes a result.
 func TestPut_HTTP_ValidationOrder(t *testing.T) {
 	srv := newTestServer(t)
-	put(t, srv, "Note.md", "one", "If-None-Match", "*")
+	put(t, srv, http.StatusCreated, "Note.md", "one", "If-None-Match", "*")
 	before := feed(t, srv)
 
 	tooLarge := strings.Repeat("x", 1025)
@@ -584,8 +589,8 @@ func TestPut_HTTP_StoreError(t *testing.T) {
 
 func TestDelete_HTTP(t *testing.T) { // AT5, I1, I5
 	srv := newTestServer(t)
-	put(t, srv, "a.md", "one", "If-None-Match", "*")
-	put(t, srv, "a.md", "two", "If-Match", quote(hashOf("one")))
+	put(t, srv, http.StatusCreated, "a.md", "one", "If-None-Match", "*")
+	put(t, srv, http.StatusOK, "a.md", "two", "If-Match", quote(hashOf("one")))
 
 	if got, want := del(t, srv, "a.md", hashOf("two")), (deleteBody{Path: "a.md", Seq: 3}); got != want {
 		t.Errorf("delete = %+v, want %+v", got, want)
@@ -598,8 +603,8 @@ func TestDelete_HTTP(t *testing.T) { // AT5, I1, I5
 // A stale delete must leave the newer content live.
 func TestDelete_HTTP_Conflict(t *testing.T) {
 	srv := newTestServer(t)
-	put(t, srv, "a.md", "one", "If-None-Match", "*")
-	put(t, srv, "a.md", "two", "If-Match", quote(hashOf("one")))
+	put(t, srv, http.StatusCreated, "a.md", "one", "If-None-Match", "*")
+	put(t, srv, http.StatusOK, "a.md", "two", "If-Match", quote(hashOf("one")))
 	before := feed(t, srv)
 
 	resp, body := call(t, srv, "DELETE", "/v1/files/a.md", "", "If-Match", quote(hashOf("one")))
@@ -611,7 +616,7 @@ func TestDelete_HTTP_Conflict(t *testing.T) {
 
 func TestDelete_HTTP_NotFound(t *testing.T) {
 	srv := newTestServer(t)
-	hash := put(t, srv, "Note.md", "one", "If-None-Match", "*").Hash
+	hash := put(t, srv, http.StatusCreated, "Note.md", "one", "If-None-Match", "*").Hash
 	before := feed(t, srv)
 
 	// note.md never existed, even though Note.md does: paths are only compared case-insensitively on PUT (I7).
@@ -625,9 +630,9 @@ func TestDelete_HTTP_NotFound(t *testing.T) {
 
 func TestDelete_HTTP_Tombstone(t *testing.T) { // I6
 	srv := newTestServer(t)
-	put(t, srv, "a.md", "one", "If-None-Match", "*")
+	put(t, srv, http.StatusCreated, "a.md", "one", "If-None-Match", "*")
 	want := del(t, srv, "a.md", hashOf("one"))
-	put(t, srv, "b.md", "two", "If-None-Match", "*") // so the tombstone's seq is not the latest one
+	put(t, srv, http.StatusCreated, "b.md", "two", "If-None-Match", "*") // so the tombstone's seq is not the latest one
 	before := feed(t, srv)
 
 	for _, base := range []string{"one", "never stored"} {
@@ -643,7 +648,7 @@ func TestDelete_HTTP_Tombstone(t *testing.T) { // I6
 func TestDelete_HTTP_NFDPath(t *testing.T) { // AT8
 	srv := newTestServer(t)
 	const nfd, nfc = "cafe\u0301.md", "caf\u00e9.md"
-	put(t, srv, nfc, "one", "If-None-Match", "*")
+	put(t, srv, http.StatusCreated, nfc, "one", "If-None-Match", "*")
 
 	if got := del(t, srv, nfd, hashOf("one")); got.Path != nfc {
 		t.Errorf("path = %+q, want %+q", got.Path, nfc)
@@ -652,9 +657,9 @@ func TestDelete_HTTP_NFDPath(t *testing.T) { // AT8
 
 func TestDelete_HTTP_CaseOnlyRename(t *testing.T) { // I7
 	srv := newTestServer(t)
-	put(t, srv, "Note.md", "one", "If-None-Match", "*")
+	put(t, srv, http.StatusCreated, "Note.md", "one", "If-None-Match", "*")
 	del(t, srv, "Note.md", hashOf("one"))
-	put(t, srv, "note.md", "one", "If-None-Match", "*")
+	put(t, srv, http.StatusCreated, "note.md", "one", "If-None-Match", "*")
 
 	want := `{"changes":[{"path":"Note.md","hash":null,"seq":2},{"path":"note.md","hash":"` + hashOf("one") + `","seq":3}],"next":3,"more":false}` + "\n"
 	if got := feed(t, srv); got != want {
@@ -666,7 +671,7 @@ func TestDelete_HTTP_CaseOnlyRename(t *testing.T) { // I7
 // The others have a single fault, so skipping the check for it changes the result.
 func TestDelete_HTTP_Validation(t *testing.T) { // AT11, AT12
 	srv := newTestServer(t)
-	hash := quote(put(t, srv, "a.md", "one", "If-None-Match", "*").Hash)
+	hash := quote(put(t, srv, http.StatusCreated, "a.md", "one", "If-None-Match", "*").Hash)
 	before := feed(t, srv)
 
 	tests := []struct {
