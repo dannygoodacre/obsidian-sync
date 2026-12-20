@@ -80,7 +80,8 @@ A precondition header that is present but empty, or sent more than once, is malf
 
 | Result | Status | Body |
 |---|---|---|
-| Written | `200` | `{"path", "hash", "seq"}` + `ETag` |
+| Created (`If-None-Match: *`, including over a tombstone) | `201` | `{"path", "hash", "seq"}` + `ETag` |
+| Updated (`If-Match`) | `200` | same as above |
 | Same content already there (idempotent retry) | `200` | same as above, seq unchanged |
 | Precondition failed | `412` | `{"error":"conflict","message":<text>,"current_hash":<hash or null>,"seq":<n>}` |
 | No precondition header | `428` | `precondition_required` |
@@ -98,7 +99,7 @@ In a `412` body, `seq` is the row's seq. If the path has never existed there is 
 
 **Incomplete body:** if reading the body fails for any reason other than size (a dropped connection, malformed chunked encoding), nothing is stored and the response is `400 bad_request`. It's a client or network fault, so it isn't logged as a server error.
 
-**Idempotent retry:** a PUT whose body hash equals the current hash returns `200` with the current seq, whatever the preconditions, so clients can retry safely after a lost response (server I6).
+**Idempotent retry:** a PUT whose body hash equals the current hash returns `200` with the current seq, whatever the preconditions (even the retry of a create whose `201` was lost), so clients can retry safely after a lost response (server I6).
 
 **Case collision:** no two live paths may be equal case-insensitively, because iOS filesystems are case-insensitive (server I7, including its known limit).
 
