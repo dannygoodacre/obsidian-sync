@@ -176,6 +176,26 @@ func TestHealthz(t *testing.T) {
 	if resp.StatusCode != http.StatusOK || body != "ok" {
 		t.Errorf("GET /healthz = %d %q, want 200 \"ok\"", resp.StatusCode, body)
 	}
+	if got := resp.Header.Get("Cache-Control"); got != "no-store" {
+		t.Errorf("200 Cache-Control = %q, want no-store", got)
+	}
+}
+
+func TestHealthz_Unavailable(t *testing.T) {
+	srv, st := newTestServerAndStore(t)
+	logs := captureLog(t)
+	_ = st.Close() // Ping now fails
+
+	resp, body := call(t, srv, "GET", "/healthz", "", "Authorization", "")
+	if want := `{"error":"unavailable","message":"database not responding"}` + "\n"; resp.StatusCode != http.StatusServiceUnavailable || body != want {
+		t.Errorf("got %d %s, want 503 %s", resp.StatusCode, body, want)
+	}
+	if got := resp.Header.Get("Cache-Control"); got != "no-store" {
+		t.Errorf("503 Cache-Control = %q, want no-store", got)
+	}
+	if !strings.Contains(logs.String(), "database is closed") {
+		t.Errorf("log %q does not contain the cause", logs)
+	}
 }
 
 func TestChanges_HTTP(t *testing.T) {
@@ -280,6 +300,75 @@ func TestChanges_HTTP_Paging(t *testing.T) { // AT9
 	}
 }
 
+// Rows are inserted with SQL, not over HTTP: 1001 PUTs would be slow and the limit is a property of the read.
+func TestChanges_HTTP_Limit(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "test.db")
+	srv, _ := newTestServerAt(t, dbPath)
+	db, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatalf("open db: %v", err)
+	}
+	defer db.Close()
+	if _, err := db.Exec(`WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i < 1001)
+		INSERT INTO files (path, hash, seq, device, updated) SELECT 'f' || i || '.md', NULL, i, 'test', 0 FROM n`); err != nil {
+		t.Fatalf("seed rows: %v", err)
+	}
+
+	for _, tt := range []struct {
+		query string
+		rows  int
+		next  int64
+	}{
+		{"", 500, 500},              // the default
+		{"?limit=1000", 1000, 1000}, // the maximum is accepted
+	} {
+		t.Run("limit"+tt.query, func(t *testing.T) {
+			resp, body := call(t, srv, "GET", "/v1/changes"+tt.query, "")
+			if resp.StatusCode != http.StatusOK {
+				t.Fatalf("status %d, want 200 (body %.200s)", resp.StatusCode, body)
+			}
+			var got changesBody
+			if err := json.Unmarshal([]byte(body), &got); err != nil {
+				t.Fatalf("body: %v", err)
+			}
+			if len(got.Changes) != tt.rows || got.Next != tt.next || !got.More {
+				t.Errorf("%d rows, next %d, more %v, want %d rows, next %d, more true", len(got.Changes), got.Next, got.More, tt.rows, tt.next)
+			}
+		})
+	}
+}
+
+// Only writes need a device ID.
+func TestGet_HTTP_NoDeviceID(t *testing.T) {
+	srv := newTestServer(t)
+	put(t, srv, http.StatusCreated, "a.md", "one", "If-None-Match", "*")
+
+	for _, path := range []string{"/v1/changes", "/v1/blobs/" + hashOf("one")} {
+		resp, body := call(t, srv, "GET", path, "", "X-Device-Id", "")
+		if resp.StatusCode != http.StatusOK {
+			t.Errorf("GET %s without X-Device-Id: %d %s, want 200", path, resp.StatusCode, body)
+		}
+	}
+}
+
+func TestGet_HTTP_StoreError(t *testing.T) {
+	for _, path := range []string{"/v1/changes", "/v1/blobs/" + hashOf("one")} {
+		t.Run(path, func(t *testing.T) {
+			srv, st := newTestServerAndStore(t)
+			logs := captureLog(t)
+			_ = st.Close() // every later store call fails
+
+			resp, body := call(t, srv, "GET", path, "")
+			if want := `{"error":"internal","message":"internal error"}` + "\n"; resp.StatusCode != http.StatusInternalServerError || body != want {
+				t.Errorf("got %d %s, want 500 %s", resp.StatusCode, body, want)
+			}
+			if !strings.Contains(logs.String(), "database is closed") {
+				t.Errorf("log %q does not contain the cause", logs)
+			}
+		})
+	}
+}
+
 func TestGetBlob_HTTP(t *testing.T) {
 	srv := newTestServer(t)
 	put(t, srv, http.StatusCreated, "a.md", "one", "If-None-Match", "*")
@@ -324,10 +413,12 @@ func TestPut_HTTP_CreateUpdate(t *testing.T) { // AT1, AT2, I1
 	}
 }
 
-func TestPut_HTTP_Conflict(t *testing.T) { // AT3
+func TestPut_HTTP_Conflict(t *testing.T) { // AT3, I5
 	srv := newTestServer(t)
 	put(t, srv, http.StatusCreated, "a.md", "one", "If-None-Match", "*")
 	put(t, srv, http.StatusOK, "a.md", "two", "If-Match", quote(hashOf("one")))
+	put(t, srv, http.StatusCreated, "gone.md", "x", "If-None-Match", "*") // seq 3
+	del(t, srv, "gone.md", hashOf("x"))                                   // seq 4, a tombstone
 	before := feed(t, srv)
 
 	tests := []struct {
@@ -338,6 +429,7 @@ func TestPut_HTTP_Conflict(t *testing.T) { // AT3
 		{"stale If-Match", "a.md", "If-Match", quote(hashOf("one")), hashOf("two"), 2},
 		{"create over a live file", "a.md", "If-None-Match", "*", hashOf("two"), 2},
 		{"update of a missing file", "new.md", "If-Match", quote(hashOf("one")), nil, 0},
+		{"update of a deleted file", "gone.md", "If-Match", quote(hashOf("x")), nil, 4},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -377,7 +469,7 @@ func TestPut_HTTP_CreateRetry(t *testing.T) { // AT14, I6
 	}
 }
 
-func TestPut_HTTP_Recreate(t *testing.T) { // AT6, I5, AT14
+func TestPut_HTTP_Recreate(t *testing.T) { // AT6, I5, I6
 	srv, st := newTestServerAndStore(t)
 	put(t, srv, http.StatusCreated, "a.md", "one", "If-None-Match", "*")
 	if _, err := st.Delete(context.Background(), "a.md", "test", hashOf("one")); err != nil {
@@ -587,7 +679,7 @@ func TestPut_HTTP_NFDPath(t *testing.T) { // AT8
 }
 
 // Each request also fails every later check, so any swap of two neighbouring checks changes a result.
-func TestPut_HTTP_ValidationOrder(t *testing.T) { // AT13
+func TestPut_HTTP_ValidationOrder(t *testing.T) { // I7, I9
 	dbPath := filepath.Join(t.TempDir(), "test.db")
 	srv, _ := newTestServerAt(t, dbPath)
 	put(t, srv, http.StatusCreated, "Note.md", "one", "If-None-Match", "*")
@@ -616,6 +708,10 @@ func TestPut_HTTP_ValidationOrder(t *testing.T) { // AT13
 		{"device", "note.md", tooLarge, []string{"X-Device-Id", ""}, 400, "bad_request"},
 		{"precondition missing", "note.md", tooLarge, nil, 428, "precondition_required"},
 		{"precondition malformed", "note.md", tooLarge, []string{"If-Match", "x"}, 400, "bad_request"},
+		// Content-Range sits between the precondition and the body size: a bad precondition beats it, and it beats an oversized body.
+		{"precondition before content-range", "note.md", tooLarge, []string{"Content-Range", "bytes 0-3/14"}, 428, "precondition_required"},
+		{"precondition malformed before content-range", "note.md", tooLarge, []string{"If-Match", "x", "Content-Range", "bytes 0-3/14"}, 400, "bad_request"},
+		{"content-range before size", "note.md", tooLarge, []string{"If-Match", stale, "Content-Range", "bytes 0-3/14"}, 400, "bad_request"},
 		{"size", "note.md", tooLarge, []string{"If-Match", stale}, 413, "too_large"},
 		{"conflict before case collision", "note.md", "two", []string{"If-Match", stale}, 412, "conflict"},
 		{"case collision before path conflict", "note.md", "two", []string{"If-None-Match", "*"}, 409, "case_collision"},
