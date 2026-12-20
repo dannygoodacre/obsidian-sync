@@ -114,7 +114,7 @@ Two packages. No interfaces unless a test needs one. Use `log/slog` for logging.
 Each milestone ends with every acceptance test for it passing.
 
 - [x] **M1: Store.** Schema, migrations, `Put`, `Delete`, `Changes`, `GetBlob`. Covers I1–I6 and I8.
-- [ ] **M2: API.** Routes, auth, path normalisation, error format. Covers I7, I9 and all of api.md §4.
+- [x] **M2: API.** Routes, auth, path normalisation, error format. Covers I7, I9 and all of api.md §4.
 - [ ] **M3: Operable.** Config, graceful shutdown, GC ticker, `/healthz`, and a README covering:
   1. Generate a token: `openssl rand -hex 32`
   2. Run: `SYNC_TOKEN=<token> ./syncd`

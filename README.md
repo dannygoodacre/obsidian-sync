@@ -9,7 +9,7 @@ In development, not yet usable.
 | Component | State |
 |---|---|
 | Server: store (M1) | Done |
-| Server: HTTP API (M2) | In progress |
+| Server: HTTP API (M2) | Done |
 | Server: config, shutdown, GC ticker (M3) | Not started |
 | Plugin | Not started |
 
