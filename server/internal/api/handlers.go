@@ -142,10 +142,18 @@ func (s *Server) handlePut(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if collision, ok := errors.AsType[*store.CaseCollisionError](err); ok { // I7
-		writeJSON(w, http.StatusConflict, caseCollisionBody{
+		writeJSON(w, http.StatusConflict, existingPathBody{
 			Error:        "case_collision",
 			Message:      "another file's path differs only by case",
 			ExistingPath: collision.ExistingPath,
+		})
+		return
+	}
+	if pc, ok := errors.AsType[*store.PathConflictError](err); ok { // I9
+		writeJSON(w, http.StatusConflict, existingPathBody{
+			Error:        "path_conflict",
+			Message:      "another file's path would be a folder of this one, or this path a folder of it",
+			ExistingPath: pc.ExistingPath,
 		})
 		return
 	}

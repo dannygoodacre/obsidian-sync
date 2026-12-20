@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"database/sql"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
@@ -20,6 +21,8 @@ import (
 	"time"
 
 	"obsidian-sync/internal/store"
+
+	_ "modernc.org/sqlite"
 )
 
 const testToken = "test-token-0123456789abcdef0123456789abcdef"
@@ -33,7 +36,12 @@ func newTestServer(t *testing.T) *httptest.Server {
 
 func newTestServerAndStore(t *testing.T) (*httptest.Server, *store.Store) {
 	t.Helper()
-	st, err := store.Open(context.Background(), filepath.Join(t.TempDir(), "test.db"))
+	return newTestServerAt(t, filepath.Join(t.TempDir(), "test.db"))
+}
+
+func newTestServerAt(t *testing.T, dbPath string) (*httptest.Server, *store.Store) {
+	t.Helper()
+	st, err := store.Open(context.Background(), dbPath)
 	if err != nil {
 		t.Fatalf("store.Open: %v", err)
 	}
@@ -533,6 +541,36 @@ func TestPut_HTTP_CaseCollision(t *testing.T) { // AT7, I7
 	}
 }
 
+func TestPut_HTTP_PathConflict(t *testing.T) { // AT13, I9
+	tests := []struct{ name, existing, path string }{
+		{"file is a folder of the new path", "f.md", "f.md/g.md"},
+		{"new path is a folder of a file", "f.md/g.md", "f.md"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			srv := newTestServer(t)
+			put(t, srv, http.StatusCreated, tt.existing, "one", "If-None-Match", "*")
+			before := feed(t, srv)
+
+			resp, body := call(t, srv, "PUT", "/v1/files/"+tt.path, "two", "If-None-Match", "*")
+			got := wantError(t, srv, before, resp, body, http.StatusConflict, "path_conflict")
+			if got["existing_path"] != tt.existing {
+				t.Errorf("existing_path = %v, want %s", got["existing_path"], tt.existing)
+			}
+		})
+	}
+
+	// The precondition is checked first: a 412 tells the client its view is stale, so it syncs before retrying.
+	t.Run("conflict first", func(t *testing.T) {
+		srv := newTestServer(t)
+		put(t, srv, http.StatusCreated, "f.md", "one", "If-None-Match", "*")
+		before := feed(t, srv)
+
+		resp, body := call(t, srv, "PUT", "/v1/files/f.md/g.md", "two", "If-Match", quote(hashOf("stale")))
+		wantError(t, srv, before, resp, body, http.StatusPreconditionFailed, "conflict")
+	})
+}
+
 func TestPut_HTTP_NFDPath(t *testing.T) { // AT8
 	srv := newTestServer(t)
 	const nfd, nfc = "cafe\u0301.md", "caf\u00e9.md"
@@ -549,9 +587,20 @@ func TestPut_HTTP_NFDPath(t *testing.T) { // AT8
 }
 
 // Each request also fails every later check, so any swap of two neighbouring checks changes a result.
-func TestPut_HTTP_ValidationOrder(t *testing.T) {
-	srv := newTestServer(t)
+func TestPut_HTTP_ValidationOrder(t *testing.T) { // AT13
+	dbPath := filepath.Join(t.TempDir(), "test.db")
+	srv, _ := newTestServerAt(t, dbPath)
 	put(t, srv, http.StatusCreated, "Note.md", "one", "If-None-Match", "*")
+	// Only data that already breaks I9 (written before I9 existed) lets a write break I7 and I9 at once.
+	// Put would reject this row, so it goes straight into the database.
+	db, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatalf("open db: %v", err)
+	}
+	defer db.Close()
+	if _, err := db.Exec(`INSERT INTO files (path, hash, seq, device, updated) VALUES ('note.md/x.md', ?, 2, 'test', 0)`, hashOf("one")); err != nil {
+		t.Fatalf("seed row that breaks I9: %v", err)
+	}
 	before := feed(t, srv)
 
 	tooLarge := strings.Repeat("x", 1025)
@@ -569,6 +618,7 @@ func TestPut_HTTP_ValidationOrder(t *testing.T) {
 		{"precondition malformed", "note.md", tooLarge, []string{"If-Match", "x"}, 400, "bad_request"},
 		{"size", "note.md", tooLarge, []string{"If-Match", stale}, 413, "too_large"},
 		{"conflict before case collision", "note.md", "two", []string{"If-Match", stale}, 412, "conflict"},
+		{"case collision before path conflict", "note.md", "two", []string{"If-None-Match", "*"}, 409, "case_collision"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

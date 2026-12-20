@@ -114,8 +114,8 @@ type conflictBody struct {
 	Seq         int64   `json:"seq"`
 }
 
-type caseCollisionBody struct {
-	Error        string `json:"error"` // always "case_collision"
+type existingPathBody struct {
+	Error        string `json:"error"` // "case_collision" or "path_conflict"
 	Message      string `json:"message"`
 	ExistingPath string `json:"existing_path"`
 }

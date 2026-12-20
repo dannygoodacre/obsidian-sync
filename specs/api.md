@@ -45,7 +45,7 @@ All routes are under `/v1`. Requests and responses use JSON unless the route car
 
 **Error body** (every 4xx/5xx, including the router's own responses): `{"error": "<code>", "message": "<human text>"}`. Some errors add fields (`412` and `409` below). An unknown route is `404 not_found`; a wrong method on a known route is `405 method_not_allowed`. An unexpected server error is `500 internal`, with the details logged rather than returned.
 
-**Validation order.** When a request has several problems, the first check that fails decides the response: auth (`401`), path (`400 invalid_path`), device ID (`400 bad_request`), precondition headers (`428` or `400`), `Content-Range` on a PUT (`400`), body size (`413`), then the write itself (`412`, then `409`).
+**Validation order.** When a request has several problems, the first check that fails decides the response: auth (`401`), path (`400 invalid_path`), device ID (`400 bad_request`), precondition headers (`428` or `400`), `Content-Range` on a PUT (`400`), body size (`413`), then the write itself (`412`, then `409 case_collision`, then `409 path_conflict`).
 
 ### GET /v1/changes?since={seq}&limit={n}
 
@@ -87,11 +87,12 @@ A precondition header that is present but empty, or sent more than once, is malf
 | No precondition header | `428` | `precondition_required` |
 | Both `If-Match` and `If-None-Match`, or a malformed value | `400` | `bad_request` |
 | Case collision | `409` | `case_collision`, plus `"existing_path"` |
+| A file and a folder with the same path | `409` | `path_conflict`, plus `"existing_path"` |
 | Too large | `413` | `too_large` |
 | `Content-Range` sent, or the body can't be read in full | `400` | `bad_request` |
 | Bad path | `400` | `invalid_path` |
 
-A request that fails both the precondition and the case-collision check gets `412`.
+A request that fails more than one of the precondition, case-collision and path-conflict checks gets the first in that order.
 
 In a `412` body, `seq` is the row's seq. If the path has never existed there is no row, so `current_hash` is `null` and `seq` is `0`; a deleted file has `current_hash` `null` and its tombstone's seq.
 
@@ -102,6 +103,8 @@ In a `412` body, `seq` is the row's seq. If the path has never existed there is 
 **Idempotent retry:** a PUT with `If-Match` whose body hash equals the current hash returns `200` with the current seq, so clients can retry safely after a lost response (server I6, AT4). Under `If-None-Match: *` a live file is always `412`, even with identical content, because RFC 9110 allows no `2xx` for a failed `If-None-Match` (AT14). **Client rule:** a `412` whose `current_hash` equals the hash of the content the client sent means the write already happened (for example a create whose `201` was lost), so treat it as success.
 
 **Case collision:** no two live paths may be equal case-insensitively, because iOS filesystems are case-insensitive (server I7, including its known limit).
+
+**Path conflict:** no live path may be a folder of another live path (`f.md` and `f.md/g.md`), compared case-insensitively like a case collision, because no filesystem can hold a file and a folder with the same name (server I9, including its known limit). `existing_path` is a live path that clashes. Paths that only share a string prefix (`f.md` and `f.mdx`) don't clash.
 
 ### DELETE /v1/files/{path...}
 
@@ -122,6 +125,8 @@ No auth. Returns `200` with the plain-text body `ok` if the DB answers. If it do
 There is no rename endpoint. The client does `PUT` on the new path (`If-None-Match: *`), then `DELETE` on the old path. Because content is stored by hash, the PUT stores no new blob. These two steps are not atomic. That's acceptable for the MVP: the worst case is a duplicate file the user deletes.
 
 A case-only rename (`Note.md` to `note.md`) reverses the order: `DELETE` the old path first, then `PUT` the new one, because the PUT would otherwise hit `409 case_collision`. Other devices briefly see a delete, then a create.
+
+Turning a file into a folder of the same name, or the reverse (`f.md` to `f.md/g.md`), also deletes first, then PUTs, because the PUT would otherwise hit `409 path_conflict`.
 
 ## 5. Decisions
 

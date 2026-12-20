@@ -62,6 +62,7 @@ Before changing any sync logic, ask: *what does a device that was offline see on
 - **I6.** Writes are idempotent. Under `If-Match`, a PUT whose body hash equals the current hash returns `200` with the current seq and does not increment seq. Under `If-None-Match: *`, a live file is always a failed precondition (`412`), even with identical content (RFC 9110 gives a failed `If-None-Match` no `2xx`); a tombstone still allows the create. A DELETE of an existing tombstone returns `200` and does not increment seq. This lets clients retry safely after a lost response.
 - **I7.** No two live (not tombstoned) paths are equal case-insensitively. iOS filesystems are case-insensitive, so `Note.md` and `note.md` cannot coexist there. Known limit (MVP): the check uses SQLite `COLLATE NOCASE`, which folds ASCII only, so `Été.md` and `été.md` are not detected. Fix this if non-ASCII names collide in practice.
 - **I8.** A blob is deleted only if no `files` row references it and `touched` is older than the retention period.
+- **I9.** No live path is a folder prefix of another live path, compared case-insensitively: no filesystem can hold a file and a folder with the same name. For example, `f.md` and `F.md/g.md` can't both be live, but `f.md` and `f.mdx` can. Tombstones never block. Known limit (MVP): same as I7, ASCII-only case folding.
 
 ## 4. Write path
 
@@ -70,7 +71,7 @@ Before changing any sync logic, ask: *what does a device that was offline see on
 1. Hash the body.
 2. Read the current row.
 3. Apply I6. It applies only to `If-Match`; if it applies, stop and return `200`.
-4. Check the precondition, then I7. A request that fails both gets `412`.
+4. Check the precondition, then I7, then I9. The first that fails decides the response.
 5. Insert the blob (`ON CONFLICT DO NOTHING`) and set `touched = now` on both the new blob and the replaced one.
 6. Increment `meta.seq`.
 7. Upsert the row.
@@ -113,7 +114,7 @@ Two packages. No interfaces unless a test needs one. Use `log/slog` for logging.
 Each milestone ends with every acceptance test for it passing.
 
 - [x] **M1: Store.** Schema, migrations, `Put`, `Delete`, `Changes`, `GetBlob`. Covers I1–I6 and I8.
-- [ ] **M2: API.** Routes, auth, path normalisation, error format. Covers I7 and all of api.md §4.
+- [ ] **M2: API.** Routes, auth, path normalisation, error format. Covers I7, I9 and all of api.md §4.
 - [ ] **M3: Operable.** Config, graceful shutdown, GC ticker, `/healthz`, and a README covering:
   1. Generate a token: `openssl rand -hex 32`
   2. Run: `SYNC_TOKEN=<token> ./syncd`
@@ -139,6 +140,7 @@ Given / When / Then. Each becomes at least one Go test, which cites the test's I
     - Given a blob that is unreferenced and was touched 1 day ago, when GC runs, then the blob is kept.
 - **AT11. Auth:** when a client sends no token or a wrong token, then the response is `401`.
 - **AT12. Bad path:** when a client does PUT `%2E%2E/x.md` (an encoded `..`) or `.obsidian/app.json`, then the response is `400 invalid_path`. (A literal `../x.md` never reaches the handler; see api.md §3.)
+- **AT13. Path conflict:** given `f.md`, when a client does PUT `f.md/g.md` with `If-None-Match: *`, then the response is `409 path_conflict` with `existing_path: "f.md"` and seq is unchanged. Given `f.md/g.md`, a PUT of `f.md` gets the same with `existing_path: "f.md/g.md"`.
 - **AT14. Create retry:** given a live `a.md` at H1, when a client does PUT with the H1 content and `If-None-Match: *`, then the response is `412` with `current_hash: H1`, and seq is unchanged.
 
 ## 10. Decisions log
