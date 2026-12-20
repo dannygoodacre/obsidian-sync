@@ -198,12 +198,12 @@ func TestChanges_HTTP_Paging(t *testing.T) { // AT9
 	srv := newTestServer(t)
 	// The feed has one row per path, at that path's latest seq. After these writes it is
 	// a.md 1, c.md 3, d.md 4, b.md 5 (a tombstone), e.md 6.
-	put(t, srv, "a.md", "one", "If-None-Match", "*")   // seq 1
-	put(t, srv, "b.md", "two", "If-None-Match", "*")   // seq 2, superseded by the delete
-	put(t, srv, "c.md", "three", "If-None-Match", "*") // seq 3
-	put(t, srv, "d.md", "four", "If-None-Match", "*")  // seq 4
-	del(t, srv, "b.md", hashOf("two"))                 // seq 5, a tombstone
-	put(t, srv, "e.md", "five", "If-None-Match", "*")  // seq 6
+	put(t, srv, http.StatusCreated, "a.md", "one", "If-None-Match", "*")   // seq 1
+	put(t, srv, http.StatusCreated, "b.md", "two", "If-None-Match", "*")   // seq 2, superseded by the delete
+	put(t, srv, http.StatusCreated, "c.md", "three", "If-None-Match", "*") // seq 3
+	put(t, srv, http.StatusCreated, "d.md", "four", "If-None-Match", "*")  // seq 4
+	del(t, srv, "b.md", hashOf("two"))                                     // seq 5, a tombstone
+	put(t, srv, http.StatusCreated, "e.md", "five", "If-None-Match", "*")  // seq 6
 
 	type row struct {
 		Path string  `json:"path"`
@@ -274,8 +274,8 @@ func TestChanges_HTTP_Paging(t *testing.T) { // AT9
 
 func TestGetBlob_HTTP(t *testing.T) {
 	srv := newTestServer(t)
-	put(t, srv, "a.md", "one", "If-None-Match", "*")
-	put(t, srv, "a.md", "two", "If-Match", quote(hashOf("one")))
+	put(t, srv, http.StatusCreated, "a.md", "one", "If-None-Match", "*")
+	put(t, srv, http.StatusOK, "a.md", "two", "If-Match", quote(hashOf("one")))
 
 	// "two" is the current content; "one" is no longer current but its blob is still served until GC removes it.
 	for _, content := range []string{"two", "one"} {
