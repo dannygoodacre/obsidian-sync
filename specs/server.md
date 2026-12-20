@@ -84,6 +84,7 @@ Before changing any sync logic, ask: *what does a device that was offline see on
 - **Blob GC:** runs every 24h from a `time.Ticker` goroutine, and once at startup:
   `DELETE FROM blobs WHERE touched < :cutoff AND hash NOT IN (SELECT hash FROM files WHERE hash IS NOT NULL)`
   with `cutoff = now - SYNC_BLOB_RETENTION`. Log the number of deleted rows.
+  The startup run happens in the background, so the server accepts requests straight away. A failed run is logged at Error and the loop carries on; GC never stops the server. The loop stops when its context is cancelled, and a run in progress finishes or aborts before the store is closed.
 - **Backups:** out of scope for the binary. Document in the README: `sqlite3 vault.db ".backup '/backups/vault-$(date +%F).db'"` from cron.
 
 ## 6. Configuration (env vars)
@@ -155,6 +156,7 @@ Given / When / Then. Each becomes at least one Go test, which cites the test's I
 - **AT14. Create retry:** given a live `a.md` at H1, when a client does PUT with the H1 content and `If-None-Match: *`, then the response is `412` with `current_hash: H1`, and seq is unchanged.
 - **AT15. Config:** given invalid values (`SYNC_MAX_BYTES=abc`, `0` or `-1`; `SYNC_BLOB_RETENTION=1d`, `0s` or `-1h`; `SYNC_SHUTDOWN_TIMEOUT=x`; no token; a 31-byte token; a token containing whitespace), syncd refuses to start with an error naming the variable. Given only a valid token, every other value is its default.
 - **AT16. Request log:** when a client makes a request, one log line records the method, path, status, duration and device ID, and the token never appears in the log. That includes a `401` with a wrong token.
+- **AT17. GC schedule:** GC runs once at start, then on every tick. A failing run is logged and doesn't stop later runs. After the context is cancelled, the loop returns and no further run starts.
 
 ## 10. Decisions log
 
