@@ -10,7 +10,7 @@ In development, not yet usable.
 |---|---|
 | Server: store (M1) | Done |
 | Server: HTTP API (M2) | Done |
-| Server: config, shutdown, GC ticker (M3) | Not started |
+| Server: config, shutdown, GC ticker (M3) | Done |
 | Plugin | Not started |
 
 ## Repository layout
@@ -31,6 +31,142 @@ go test ./...
 ```
 
 CI runs `gofmt`, `go vet` and `go test -race` on every pull request.
+
+## Running the server
+
+### Build
+
+There are no release binaries. Build from source with the Go version in `server/go.mod`:
+
+```sh
+cd server
+go build -o syncd ./cmd/syncd
+```
+
+### Generate a token
+
+```sh
+openssl rand -hex 32
+```
+
+The plugin needs the same token.
+
+### Configure
+
+syncd is configured with environment variables. Only `SYNC_TOKEN` is required.
+
+| Var | Default | Notes |
+|---|---|---|
+| `SYNC_ADDR` | `127.0.0.1:8080` | Listen address |
+| `SYNC_DB` | `./vault.db` | SQLite file path |
+| `SYNC_TOKEN` | none (required) | At least 32 bytes, no whitespace |
+| `SYNC_MAX_BYTES` | `52428800` (50 MiB) | Max upload size |
+| `SYNC_BLOB_RETENTION` | `720h` | How long unreferenced blobs are kept before GC deletes them |
+| `SYNC_SHUTDOWN_TIMEOUT` | `10s` | How long shutdown waits for in-flight requests |
+
+Durations use Go's `time.ParseDuration` format (`90m`, `720h`). An invalid value stops syncd at startup with exit code `2` and a message naming the variable.
+
+Each upload is held in memory while it's written, so `SYNC_MAX_BYTES` is also roughly the RAM one upload can use. There's deliberately no upper limit, so size it to your machine.
+
+To try it out:
+
+```sh
+SYNC_TOKEN=<token> ./syncd
+curl http://127.0.0.1:8080/healthz   # ok
+```
+
+### Run as a service
+
+A minimal systemd unit. It runs as a dedicated `syncd` user, keeps the database in `/var/lib/syncd`, and logs to journald.
+
+Install the binary, create the user and the token file. The token file is readable only by root; systemd reads it before dropping to the `syncd` user.
+
+```sh
+sudo install -m 0755 server/syncd /usr/local/bin/syncd
+sudo useradd --system --home-dir /var/lib/syncd --shell /usr/sbin/nologin syncd
+sudo install -m 0600 -o root -g root /dev/null /etc/syncd.env
+printf 'SYNC_TOKEN=%s\n' "$(openssl rand -hex 32)" | sudo tee /etc/syncd.env >/dev/null
+sudo cat /etc/syncd.env   # the token, for the plugin
+```
+
+`/etc/systemd/system/syncd.service`:
+
+```ini
+[Unit]
+Description=obsidian-sync server
+After=network.target
+
+[Service]
+User=syncd
+Group=syncd
+ExecStart=/usr/local/bin/syncd
+EnvironmentFile=/etc/syncd.env
+Environment=SYNC_DB=/var/lib/syncd/vault.db
+# Creates /var/lib/syncd, owned by the syncd user and private to it: the database holds your notes.
+StateDirectory=syncd
+StateDirectoryMode=0700
+Restart=on-failure
+# Exit code 2 is invalid config: restarting won't fix it.
+RestartPreventExitStatus=2
+
+[Install]
+WantedBy=multi-user.target
+```
+
+Enable and start it, then read its logs:
+
+```sh
+sudo systemctl daemon-reload
+sudo systemctl enable --now syncd
+journalctl -u syncd -f
+```
+
+### Expose on the tailnet
+
+syncd listens on `127.0.0.1` only. Tailscale Serve proxies it to your tailnet over HTTPS:
+
+```sh
+sudo tailscale serve --bg 8080
+```
+
+The [Tailscale docs](https://tailscale.com/kb/1242/tailscale-serve) say only `http://127.0.0.1` targets are supported, which is syncd's default. `--bg` keeps the config across reboots. To check it, or to turn it off:
+
+```sh
+tailscale serve status
+sudo tailscale serve reset   # removes all Serve config on this machine
+```
+
+### Back up
+
+Back up with `VACUUM INTO`, which writes a consistent copy while syncd keeps serving writes. It needs the `sqlite3` CLI on the server. Run it as the `syncd` user, so any `-wal` or `-shm` file it creates is one syncd can still open, and keep the backups private too:
+
+```sh
+sudo install -d -m 0700 -o syncd -g syncd /backups
+sudo -u syncd sqlite3 /var/lib/syncd/vault.db "VACUUM INTO '/backups/vault-$(date +%F).db'"
+```
+
+`VACUUM INTO` fails if the target file already exists, so use a new filename each time. To run it daily from the `syncd` user's crontab (`sudo crontab -u syncd -e`), with `%` escaped as `\%` because cron treats a bare `%` as a newline:
+
+```
+0 3 * * * sqlite3 /var/lib/syncd/vault.db "VACUUM INTO '/backups/vault-$(date +\%F).db'"
+```
+
+Don't use `sqlite3 .backup`: under steady writes it can restart indefinitely, and a killed run leaves a file that passes `PRAGMA integrity_check` but has no tables.
+
+### Restore
+
+1. Stop syncd: `sudo systemctl stop syncd`.
+2. Replace the database with the backup, and delete any leftover `-wal` and `-shm` files so they aren't applied to the restored copy:
+
+   ```sh
+   sudo install -m 0600 -o syncd -g syncd /backups/vault-<date>.db /var/lib/syncd/vault.db
+   sudo rm -f /var/lib/syncd/vault.db-wal /var/lib/syncd/vault.db-shm
+   ```
+
+3. Start syncd: `sudo systemctl start syncd`.
+
+> [!WARNING]
+> Restoring moves the server's seq backwards, and anything written after the backup is gone from the server. After a restore, every device must reset its sync state and do a full sync. A device that doesn't will silently miss edits, because its cursor is ahead of the server's seq. The server doesn't detect this yet.
 
 ## How this is built
 

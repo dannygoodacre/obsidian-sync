@@ -203,6 +203,9 @@ func TestRun_TimeoutStillClosesStore(t *testing.T) { // AT18
 	if c := s.exitCode(t); c != 1 {
 		t.Errorf("exit code %d, want 1", c)
 	}
+	if !strings.Contains(s.log.String(), "level=WARN msg=\"shutdown wait ended") {
+		t.Errorf("no warning that the shutdown wait ended:\n%s", s.log)
+	}
 	_ = pw.Close() // the client waits for its body writer even after the server hangs up
 	if err := <-put; err == nil {
 		t.Error("cut-off PUT succeeded")
@@ -232,6 +235,10 @@ func TestRun_WaitsForGCLoop(t *testing.T) { // AT18, AT17
 	release := lockDB(t, db)
 
 	s := startSyncd(t, db, nil)
+	// Listening while the startup GC is still held shows it runs in the background (AT17).
+	if strings.Contains(s.log.String(), "blob gc") {
+		t.Fatalf("startup GC finished before syncd listened:\n%s", s.log)
+	}
 	waitFor(t, "GC to block on the lock", func() bool { return stackHas("store.(*Store).GC") })
 	s.cancel()
 	s.exitCode(t)

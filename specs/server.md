@@ -85,7 +85,7 @@ Before changing any sync logic, ask: *what does a device that was offline see on
   `DELETE FROM blobs WHERE touched < :cutoff AND hash NOT IN (SELECT hash FROM files WHERE hash IS NOT NULL)`
   with `cutoff = now - SYNC_BLOB_RETENTION`. Log the number of deleted rows.
   The startup run happens in the background, so the server accepts requests straight away. A failed run is logged at Error and the loop carries on; GC never stops the server. The loop stops when its context is cancelled, and a run in progress finishes or aborts before the store is closed.
-- **Backups:** out of scope for the binary. Document in the README: `sqlite3 vault.db ".backup '/backups/vault-$(date +%F).db'"` from cron.
+- **Backups:** out of scope for the binary. Document in the README: `sqlite3 vault.db "VACUUM INTO '/backups/vault-$(date +%F).db'"` from cron (`%` escaped as `\%` in the crontab). Not `.backup`: under steady writes it can restart indefinitely, and a killed run leaves a file that passes `integrity_check` but has no tables.
 
 ## 6. Configuration (env vars)
 
@@ -126,7 +126,7 @@ If the timeout expires, close the remaining connections, log a warning, still cl
 
 A SIGINT or SIGTERM that arrives while syncd is still starting (before it listens, e.g. during the store open) is a clean stop: log `shutting down` and exit `0`. An open or listen failure with no signal still exits `1`.
 
-Exit codes: `0` clean shutdown; `1` runtime failure (shutdown timeout expired or cut short, store failed to open, listen failed); `2` invalid config, before the DB is opened.
+Exit codes: `0` clean shutdown; `1` runtime failure (shutdown timeout expired or cut short, store failed to open or close, listen failed); `2` invalid config, before the DB is opened.
 
 ## 7. Project layout
 
@@ -147,11 +147,11 @@ Each milestone ends with every acceptance test for it passing.
 
 - [x] **M1: Store.** Schema, migrations, `Put`, `Delete`, `Changes`, `GetBlob`. Covers I1–I6 and I8.
 - [x] **M2: API.** Routes, auth, path normalisation, error format. Covers I7, I9 and all of api.md §4.
-- [ ] **M3: Operable.** Config, graceful shutdown, GC ticker, `/healthz`, and a README covering:
+- [x] **M3: Operable.** Config, graceful shutdown, GC ticker, `/healthz`, and a README covering:
   1. Generate a token: `openssl rand -hex 32`
   2. Run: `SYNC_TOKEN=<token> ./syncd`
   3. Expose on the tailnet: `tailscale serve --bg 8080` (check the syntax against `tailscale serve --help`)
-  4. Back up: the `sqlite3 .backup` cron line from §5
+  4. Back up: the `VACUUM INTO` cron line from §5
 - [ ] **M4: Push (post-MVP).** `GET /v1/ws` sends `{"seq": n}` after each commit.
 
 ## 9. Acceptance tests
