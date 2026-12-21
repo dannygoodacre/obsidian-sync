@@ -2,6 +2,7 @@
 
 ## 0.1.0 (2026-12-21)
 
+First release of syncd, the sync server. It keeps one Obsidian vault in a single SQLite file and serves the HTTP API from `specs/api.md` to your devices over Tailscale, using one shared token. To build, configure, run it as a service and back it up, follow "Running the server" in the README. The Obsidian plugin isn't out yet, so this release is for setting up and testing the server. It doesn't sync a vault on its own yet.
 
 ### Features
 
