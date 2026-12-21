@@ -40,3 +40,31 @@ jobs:
           fi
       - run: go vet ./...
       - run: go test -race ./...
+
+  plugin:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: plugin
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.ref }}
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24 # the major in plugin/package.json engines
+          cache: npm
+          cache-dependency-path: plugin/package-lock.json
+      - run: npm ci
+      - run: npm run lint
+      - run: npm run build
+      - run: npm test
+      - name: TypeScript only
+        run: |
+          BAD=$(git ls-files . | grep -E '\.(js|mjs|cjs)$' || true)
+          if [ -n "$BAD" ]; then echo "::error::JavaScript files are tracked:"; echo "$BAD"; exit 1; fi
+      - name: eslint-disable needs a reason
+        run: |
+          if git grep -nE 'eslint-disable' -- . ':!package-lock.json' | grep -v ' -- '; then
+            echo "::error::eslint-disable comments need ' -- <why>'"; exit 1
+          fi

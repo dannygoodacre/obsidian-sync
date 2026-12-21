@@ -11,6 +11,7 @@ Status: draft v0.1 (2026-12-21). Scope: the TypeScript Obsidian plugin in `plugi
 | All HTTP through Obsidian's `requestUrl` | It isn't subject to CORS, which matters on mobile |
 | Sync engine behind a small `Vault` interface | Unit tests use an in-memory vault; only `main.ts` touches Obsidian's API |
 | No runtime dependencies | Hashing (`crypto.subtle`) and HTTP (`requestUrl`) are built in |
+| Plugin id `syncd`, name "Syncd" | Obsidian forbids "obsidian" in a plugin's id and name. Matching the server binary makes the pair read as one product, and both were free in the community directory (2026-12-21) |
 | `minAppVersion` 1.11.4 | The first version with `app.secretStorage` |
 | Whole-file transfers, pull before push in every pass | Matches the API; pulling first turns most conflicts into a clean `If-Match` |
 
@@ -26,7 +27,8 @@ Status: draft v0.1 (2026-12-21). Scope: the TypeScript Obsidian plugin in `plugi
 **No `any`.**
 - eslint runs with type information. `@typescript-eslint/no-explicit-any` and the `no-unsafe-*` rules (`assignment`, `member-access`, `call`, `return`, `argument`) are errors, so `any` coming from a library can't spread either. Examples are `requestUrl(...).json`, `JSON.parse` and `loadData()`.
 - Take such values as `unknown` and narrow them where they enter. `api.ts` checks every response's shape before the engine sees it, and the settings loader does the same for `data.json`.
-- If an `any` really can't be avoided, it gets `// eslint-disable-next-line <rule> -- <why>`. CI fails on any `eslint-disable` comment without a `-- <why>`, and `reportUnusedDisableDirectives` is an error, so stale disables don't pile up.
+- There is no escape hatch: `eslint-plugin-obsidianmd` refuses any `eslint-disable` of `no-explicit-any`, even with a reason, and that's kept (2026-12-21). An `any` from a library can always be taken as `unknown` and narrowed.
+- Disabling any other rule needs `// eslint-disable-next-line <rule> -- <why>`. CI fails on an `eslint-disable` comment without a `-- <why>`, and `reportUnusedDisableDirectives` is an error, so stale disables don't pile up.
 
 ## 2. Settings
 
