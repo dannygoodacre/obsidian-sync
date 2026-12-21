@@ -10,7 +10,7 @@ In development, not yet usable.
 |---|---|
 | Server: store (M1) | Done |
 | Server: HTTP API (M2) | Done |
-| Server: config, shutdown, GC ticker (M3) | In progress |
+| Server: config, shutdown, GC ticker (M3) | Done |
 | Plugin | Not started |
 
 ## Repository layout
