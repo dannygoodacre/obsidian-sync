@@ -5,7 +5,23 @@
     "server": {
       "release-type": "go",
       "component": "server",
-      "initial-version": "0.1.0"
+      "initial-version": "0.1.0",
+      "prerelease": true
+    },
+    "plugin": {
+      "release-type": "node",
+      "component": "plugin",
+      "initial-version": "0.1.0",
+      "include-component-in-tag": false,
+      "include-v-in-tag": false,
+      "include-v-in-release-name": false,
+      "extra-files": [
+        {
+          "type": "json",
+          "path": "manifest.json",
+          "jsonpath": "$.version"
+        }
+      ]
     }
   }
 }
