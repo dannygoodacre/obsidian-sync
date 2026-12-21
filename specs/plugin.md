@@ -13,6 +13,7 @@ Status: draft v0.1 (2026-12-21). Scope: the TypeScript Obsidian plugin in `plugi
 | No runtime dependencies | Hashing (`crypto.subtle`) and HTTP (`requestUrl`) are built in |
 | Plugin id `syncd`, name "Syncd" | Obsidian forbids "obsidian" in a plugin's id and name. Matching the server binary makes the pair read as one product, and both were free in the community directory (2026-12-21) |
 | `minAppVersion` 1.13.2 | The first version with the declarative settings API's `secret` control, which keeps the token in `app.secretStorage` (2026-12-21). The declarative API also puts the settings in Obsidian's settings search |
+| Paths matched in NFC, local names kept (2026-12-21) | The server stores NFC and iOS can name files in NFD; renaming local files would surprise the user and other apps |
 | Whole-file transfers, pull before push in every pass | Matches the API; pulling first turns most conflicts into a clean `If-Match` |
 
 **Allowed dependencies (all dev-only):** `obsidian`, `typescript`, `esbuild`, `eslint`, `@eslint/js`, `typescript-eslint`, `eslint-plugin-obsidianmd`, `globals`, `jiti`, `@types/node`, `vitest`. Ask before adding any other.
@@ -44,12 +45,14 @@ Sync doesn't start until all three are set. A **Test connection** button calls `
 
 ## 3. Local state
 
-One object in `data.json`, saved with `saveData` at most every 5 s and at the end of each sync pass:
+One object under `sync` in `data.json`, beside the settings, saved with `saveData` at most every 5 s and at the end of each sync pass. Saving either part keeps the other. A `sync` part with the wrong shape is replaced by an empty state with one notice, so the next pass treats it as a first link (§7):
 
 - `epoch`: the server epoch the cursor belongs to.
 - `cursor`: the last `next` fully applied (PI2).
-- `files`: for each synced path, the **base**: the hash both sides last agreed on, plus the local `mtime` and `size` when it was recorded, so unchanged files aren't re-hashed.
-- `skipped`: paths left out of sync and why (`too_large`, `case_collision`, `path_conflict`).
+- `files`: for each synced path, the **base**: the hash both sides last agreed on, plus the local `mtime` and `size` when that hash was last seen. The `mtime` and `size` are only a cache for skipping re-hashes: a file whose `mtime` or `size` differs is re-hashed, and if the hash still matches they are refreshed. That isn't a base change.
+- `skipped`: paths left out of sync and why (`too_large`, `case_collision`, `path_conflict`, `unicode_collision`).
+
+Paths are matched in NFC, as the server stores them: every path the engine sees and every key in `files` and `skipped` is the NFC form (`String.prototype.normalize('NFC')`). Local files keep their names: reads and writes of an NFC path go to the local file whose NFC form matches, and a path with no local file is created under its NFC name. If two local files have the same NFC form, the engine sees neither, the NFC path goes in `skipped` as `unicode_collision`, and one notice names both files.
 
 A file is **locally changed** if its current hash differs from its base, **new** if it has no base, and **locally deleted** if it has a base but no file.
 
@@ -86,7 +89,7 @@ If a blob is `404`, the file changed again after the listing; end the pass witho
 
 - `412` on a PUT: if `current_hash` equals the hash sent, the write already happened (api.md client rule), so set the base. Otherwise it's a conflict (§6).
 - `412` on a DELETE: someone changed the file, and an edit beats a delete, so download the server's version and set the base.
-- `409 case_collision` or `path_conflict`, or `413 too_large`: add to `skipped`, show one notice naming the file, and carry on. A skipped path is retried when it next changes locally.
+- `409 case_collision` or `path_conflict`, or `413 too_large`: add to `skipped`, show one notice naming the file, and carry on. A skipped path is retried when it next changes locally. A `unicode_collision` is found when listing local files, not by the server, and is dropped from `skipped` once only one local file has that NFC form.
 - A network error or `5xx` leaves the path queued for the next pass.
 
 The base changes only after the server confirms a write or a download completes (PI5).
@@ -148,7 +151,7 @@ plugin/test/                Vitest: unit tests on the in-memory vault, integrati
 - **PI2.** `cursor` advances only after every change up to it has been applied and the state saved.
 - **PI3.** At most one sync pass runs at a time.
 - **PI4.** The token is stored only in `app.secretStorage` and is never logged or shown.
-- **PI5.** A base changes only when the server confirms a write, or a download of that hash completes.
+- **PI5.** A base's hash changes only when the server confirms a write, or a download of that hash completes. Refreshing its cached `mtime` and `size` isn't a base change.
 
 ## 12. Milestones
 
