@@ -31,3 +31,18 @@ test.each([
 	expect(res.headers.get('ETag')).toBe(`"${ours}"`);
 	expect(body.hash).toBe(ours);
 });
+
+// The server stores paths in NFC (golang.org/x/text); the plugin keys them with
+// String.prototype.normalize, so an NFD-named file must come back under the same key.
+test('the server path for an NFD-named PUT equals the plugin NFC key', async () => {
+	const nfd = 'Cafe\u0301/re\u0301sume\u0301 \u1100\u1161.md'; // decomposed Latin and Hangul
+	const res = await fetch(`${syncd.url}/v1/files/${encodeURI(nfd)}`, {
+		method: 'PUT',
+		headers: { Authorization: `Bearer ${syncd.token}`, 'X-Device-Id': 'laptop', 'If-None-Match': '*' },
+		body: 'x',
+	});
+	expect(res.status).toBe(201);
+	const body = (await res.json()) as { path?: unknown };
+	expect(body.path).toBe(nfd.normalize('NFC'));
+	expect(body.path).not.toBe(nfd);
+});

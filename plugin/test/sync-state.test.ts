@@ -3,7 +3,8 @@ import { DataFile } from '../src/data';
 import { SettingsStore } from '../src/settings';
 import { classify } from '../src/sync/classify';
 import { sha256Hex } from '../src/sync/hash';
-import { StateStore, type Base } from '../src/sync/state';
+import { NfcVault } from '../src/sync/nfc';
+import { StateStore, emptyState, type Base, type SyncState } from '../src/sync/state';
 import { isSyncablePath } from '../src/sync/vault';
 import { MemoryVault, bytes } from './memory-vault';
 
@@ -69,16 +70,24 @@ async function based(vault: MemoryVault, path: string): Promise<Base> {
 	return { hash: await sha256Hex(f.data), mtime: f.mtime, size: f.size };
 }
 
+function stateWith(files: Map<string, Base>) {
+	return { ...emptyState(), files };
+}
+
+async function run(local: MemoryVault, state: SyncState, notices: string[] = []) {
+	return classify(new NfcVault(local), state, (m) => notices.push(m));
+}
+
 test('classifies changed, new, deleted and unchanged', async () => {
 	const vault = new MemoryVault();
 	for (const p of ['same.md', 'edited.md', 'gone.md']) await vault.write(p, bytes(`v1 ${p}`));
 	const files = new Map<string, Base>();
 	for (const p of ['same.md', 'edited.md', 'gone.md']) files.set(p, await based(vault, p));
 	await vault.write('edited.md', bytes('v2, longer'));
-	await vault.trash('gone.md');
+	await vault.moveToTrash('gone.md');
 	await vault.write('fresh.md', bytes('new'));
 
-	const got = await classify(vault, files);
+	const got = await run(vault, stateWith(files));
 	const status = Object.fromEntries([...got].map(([p, c]) => [p, c.status]));
 	expect(status).toEqual({ 'same.md': 'unchanged', 'edited.md': 'changed', 'gone.md': 'deleted', 'fresh.md': 'new' });
 	expect(got.get('edited.md')?.hash).toBe(await sha256Hex(bytes('v2, longer')));
@@ -89,28 +98,83 @@ test('re-hashes only when mtime or size differ from the base', async () => {
 	const vault = new MemoryVault();
 	await vault.write('n.md', bytes('hello'));
 	const base = await based(vault, 'n.md');
-	const files = new Map([['n.md', base]]);
+	const state = stateWith(new Map([['n.md', base]]));
 	const f = vault.files.get('n.md');
 	if (!f) throw new Error('n.md');
 
 	// Same mtime and size: trusted without reading, even though the bytes changed. This is the
 	// shortcut in classify, pinned so a change to it is deliberate.
 	f.data = bytes('jello');
-	expect((await classify(vault, files)).get('n.md')?.status).toBe('unchanged');
+	expect((await run(vault, state)).get('n.md')?.status).toBe('unchanged');
 	expect(vault.reads).toBe(0);
 
-	// mtime differs, same bytes as the base: read and hashed, still unchanged.
-	f.data = bytes('hello');
-	f.mtime++;
-	expect((await classify(vault, files)).get('n.md')?.status).toBe('unchanged');
-	expect(vault.reads).toBe(1);
-
-	// Size differs: read and hashed, changed.
-	f.mtime = base.mtime;
+	// Size differs: read and hashed, changed, and the base is left alone (PI5).
 	f.data = bytes('hello!');
 	f.size = 6;
-	expect((await classify(vault, files)).get('n.md')?.status).toBe('changed');
-	expect(vault.reads).toBe(2);
+	expect((await run(vault, state)).get('n.md')?.status).toBe('changed');
+	expect(vault.reads).toBe(1);
+	expect(state.files.get('n.md')).toEqual(base);
+});
+
+// A touched file (new mtime, same bytes) is hashed once; its stat is then remembered, keeping the
+// hash, so the next classify trusts it again instead of re-hashing every pass.
+test('a touched file is hashed once, then not again', async () => {
+	const vault = new MemoryVault();
+	await vault.write('n.md', bytes('hello'));
+	const base = await based(vault, 'n.md');
+	const state = stateWith(new Map([['n.md', base]]));
+	await vault.write('n.md', bytes('hello'));
+
+	expect((await run(vault, state)).get('n.md')?.status).toBe('unchanged');
+	expect(vault.reads).toBe(1);
+	expect(state.files.get('n.md')).toEqual({ ...base, mtime: base.mtime + 1 });
+	expect((await run(vault, state)).get('n.md')?.status).toBe('unchanged');
+	expect(vault.reads).toBe(1);
+});
+
+const nfc = 'caf\u00e9.md';
+const nfd = 'cafe\u0301.md';
+
+// The server keys paths in NFC; iOS may name the file in NFD. The engine and state use NFC.
+test('an NFD local file is classified under its NFC key', async () => {
+	const vault = new MemoryVault();
+	await vault.write(nfd, bytes('x'));
+	const got = await run(vault, emptyState());
+	expect([...got.keys()]).toEqual([nfc]);
+	expect(got.get(nfc)?.status).toBe('new');
+});
+
+test('a write to the NFC path updates the NFD-named file, and a missing one is created in NFC', async () => {
+	const local = new MemoryVault();
+	await local.write(nfd, bytes('old'));
+	const vault = new NfcVault(local);
+	await vault.list();
+	await vault.write(nfc, bytes('new'));
+	expect([...local.files.keys()]).toEqual([nfd]);
+	expect(new TextDecoder().decode(await vault.read(nfc))).toBe('new');
+
+	await vault.write('na\u0303o.md'.normalize('NFC'), bytes('y'));
+	expect([...local.files.keys()]).toEqual([nfd, 'n\u00e3o.md']);
+});
+
+test('two names that collide in NFC are both skipped, with one notice, and never deleted', async () => {
+	const vault = new MemoryVault();
+	await vault.write(nfc, bytes('a'));
+	await vault.write(nfd, bytes('b'));
+	const state = stateWith(new Map([[nfc, { hash: 'a'.repeat(64), mtime: 1, size: 1 }]]));
+	const notices: string[] = [];
+
+	expect((await run(vault, state, notices)).size).toBe(0);
+	expect(state.skipped.get(nfc)).toBe('unicode_collision');
+	expect(notices).toHaveLength(1);
+	expect(notices[0]).toContain(nfc);
+	expect(notices[0]).toContain(nfd);
+	await run(vault, state, notices);
+	expect(notices).toHaveLength(1); // once per path
+
+	await vault.moveToTrash(nfd); // resolved: synced again
+	expect((await run(vault, state, notices)).get(nfc)?.status).toBe('changed');
+	expect(state.skipped.has(nfc)).toBe(false);
 });
 
 test('state round-trips through data.json beside the settings', async () => {

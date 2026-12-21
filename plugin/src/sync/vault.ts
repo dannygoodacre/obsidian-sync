@@ -7,14 +7,16 @@ export interface FileStat {
 }
 
 export interface Vault {
-	// Every file, as a vault-relative path, that passes isSyncablePath.
+	// Every file, as a vault-relative path, that passes isSyncablePath. Local vaults give on-disk
+	// names; NfcVault, which the engine uses, gives NFC paths.
 	list(): Promise<string[]>;
 	stat(path: string): Promise<FileStat | null>;
 	read(path: string): Promise<ArrayBuffer>;
 	// Creates the file and any missing folders, or replaces its contents.
 	write(path: string, data: ArrayBuffer): Promise<void>;
-	// To Obsidian's .trash, so a removed file can still be recovered by hand.
-	trash(path: string): Promise<void>;
+	// To Obsidian's .trash, so a removed file can still be recovered by hand. Not named trash():
+	// the Obsidian lint takes any Vault.trash() call for Obsidian's own.
+	moveToTrash(path: string): Promise<void>;
 }
 
 // api.md's path rules, so the engine never sees a path the server would reject. The dot rule

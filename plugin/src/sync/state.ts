@@ -6,14 +6,16 @@ import type { DataStore } from '../settings';
 
 export interface Base {
 	hash: string; // the hash both sides last agreed on
-	mtime: number; // the local file's mtime and size when the base was recorded
+	// The local file's mtime and size when that hash was last seen: only a cache for skipping
+	// re-hashes, so refreshing them isn't a base change (PI5 covers the hash).
+	mtime: number;
 	size: number;
 }
 
-export type SkipReason = 'too_large' | 'case_collision' | 'path_conflict';
-const SKIP_REASONS: readonly string[] = ['too_large', 'case_collision', 'path_conflict'];
+export type SkipReason = 'too_large' | 'case_collision' | 'path_conflict' | 'unicode_collision';
+const SKIP_REASONS: readonly string[] = ['too_large', 'case_collision', 'path_conflict', 'unicode_collision'];
 
-// Maps, not objects, so a file named __proto__ is just another key.
+// Keyed by NFC path. Maps, not objects, so a file named __proto__ is just another key.
 export interface SyncState {
 	epoch: string | null; // null until first link
 	cursor: number;

@@ -33,7 +33,7 @@ export class MemoryVault implements Vault {
 		return Promise.resolve();
 	}
 
-	trash(path: string): Promise<void> {
+	moveToTrash(path: string): Promise<void> {
 		if (!this.files.delete(path)) return Promise.reject(new Error(`No file at ${path}`));
 		this.trashed.push(path);
 		return Promise.resolve();

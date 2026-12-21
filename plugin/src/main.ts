@@ -2,6 +2,7 @@ import { Notice, Plugin, PluginSettingTab, requestUrl, type TFile, type SettingD
 import { describeConnection, testConnection, type Transport } from './api';
 import { DataFile } from './data';
 import { SettingsStore, deviceNameError, isSettingKey, serverUrlError } from './settings';
+import { NfcVault } from './sync/nfc';
 import { StateStore } from './sync/state';
 import { isSyncablePath, type FileStat, type Vault as SyncVault } from './sync/vault';
 
@@ -43,7 +44,7 @@ export class ObsidianVault implements SyncVault {
 
 	// Always Obsidian's .trash in the vault, as Vault.trash(file, false) does, so a trashed file
 	// can be recovered. FileManager.trashFile follows the user's setting, which may delete for good.
-	trash(path: string): Promise<void> {
+	moveToTrash(path: string): Promise<void> {
 		return this.vault.adapter.trashLocal(this.file(path).path);
 	}
 
@@ -58,6 +59,7 @@ export default class SyncdPlugin extends Plugin {
 	data = new DataFile(this);
 	store = new SettingsStore(this.data, this.app.secretStorage);
 	state = new StateStore(this.data, (message) => new Notice(message));
+	syncVault = new NfcVault(new ObsidianVault(this.app.vault));
 
 	async onload(): Promise<void> {
 		await this.store.load();
