@@ -122,11 +122,14 @@ Obsidian's rename event becomes a push of the new path and a delete of the old o
 - Server releases are marked pre-release, because BRAT installs the release with the highest version across the whole repo (it reads `server-v0.2.0` as `0.2.0`). release-please's `prerelease: true` only sets the GitHub pre-release flag, and only for versions with a pre-release suffix or major 0 (`src/manifest.ts`); it doesn't change the version scheme. So a server `1.0.0` would be published as a full release: revisit before the server reaches 1.0.
 - Install on each device with BRAT, from this repo.
 
-**To verify in P1, before relying on it:**
-- A normal BRAT install ignores pre-releases. Its lookup function defaults to excluding them, but the install path's argument wasn't traced.
-- Where `app.secretStorage` keeps secrets on Linux and iOS.
-- Which event fires when the app returns to the foreground on iOS.
-- Whether renaming a folder fires one rename event per file.
+**Checked in P1** (#49, 2026-12-21, Obsidian 1.15.0 on Linux and 1.15.1 on iOS, BRAT installing Syncd 0.1.0 from this repo):
+- A normal BRAT install ignores pre-releases: it installed plugin `0.1.0`, although the pre-release `server-v0.2.0` reads as a higher version.
+- On Linux, `data.json` holds only the secret's name (`tokenSecret`), and the token appears nowhere in the vault folder or in plain text under `~/.config/obsidian`. Where Obsidian keeps it exactly (probably encrypted by the OS) wasn't traced. iOS runs the same code, but its storage couldn't be inspected.
+- Test connection reports "Connected to syncd" on both devices against a `syncd` served over Tailscale.
+
+**Still to check**, in the ticket that first relies on it:
+- Which event fires when the app returns to the foreground on iOS (#55).
+- Whether renaming a folder fires one rename event per file (#54).
 
 ## 10. Project layout
 
@@ -151,7 +154,7 @@ plugin/test/                Vitest: unit tests on the in-memory vault, integrati
 
 Each milestone ends with every acceptance test for it passing.
 
-- [ ] **P1: Scaffold.** Project, CI, settings, Test connection, release pipeline, and a BRAT install on Linux and iPhone. Settles the "verify in P1" list in §9.
+- [x] **P1: Scaffold.** Project, CI, settings, Test connection, release pipeline, and a BRAT install on Linux and iPhone. Records what P1 checked in §9.
 - [ ] **P2: Pull.** Local state, the pull half of §5 for a device with no local changes, and first link into an empty vault.
 - [ ] **P3: Push.** Triggers, the push half of §5, conflicts, renames and skipped files.
 - [ ] **P4: First link and hardening.** §7 reconciliation (including an epoch change), the deleted-elsewhere modal, and syncing the real vault between the desktop and the iPhone.
