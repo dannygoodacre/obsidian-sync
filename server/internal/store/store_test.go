@@ -4,10 +4,12 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"database/sql"
 	"encoding/hex"
 	"errors"
 	"fmt"
 	"path/filepath"
+	"regexp"
 	"testing"
 	"time"
 )
@@ -69,8 +71,8 @@ func TestOpen_AppliesMigrations(t *testing.T) {
 		if err := store.db.QueryRowContext(ctx, "PRAGMA user_version").Scan(&version); err != nil {
 			t.Fatalf("read user_version: %v", err)
 		}
-		if version != 1 {
-			t.Errorf("Open #%d: user_version = %d, want 1", i+1, version)
+		if version != 2 {
+			t.Errorf("Open #%d: user_version = %d, want 2", i+1, version)
 		}
 
 		if err := store.Close(); err != nil {
@@ -112,7 +114,7 @@ func TestPut_Create(t *testing.T) { // AT1, I1
 		t.Errorf("got %+v, want seq 1, hash of v1, Unchanged false", res)
 	}
 
-	changes, _, _, err := s.Changes(context.Background(), 0, 500)
+	changes, _, _, _, err := s.Changes(context.Background(), 0, 500)
 	if err != nil {
 		t.Fatalf("Changes: %v", err)
 	}
@@ -219,7 +221,7 @@ func TestDelete_Tombstone(t *testing.T) { // AT5, I5
 		t.Errorf("seq = %d, want 2", seq)
 	}
 
-	changes, _, _, err := s.Changes(context.Background(), 0, 500)
+	changes, _, _, _, err := s.Changes(context.Background(), 0, 500)
 	if err != nil {
 		t.Fatalf("Changes: %v", err)
 	}
@@ -302,7 +304,7 @@ func TestChanges_Paging(t *testing.T) { // AT9
 		n    int
 		more bool
 	}{{500, true}, {500, true}, {200, false}} {
-		changes, next, more, err := s.Changes(ctx, since, 500)
+		changes, next, more, _, err := s.Changes(ctx, since, 500)
 		if err != nil {
 			t.Fatalf("page %d: %v", i+1, err)
 		}
@@ -316,7 +318,7 @@ func TestChanges_Paging(t *testing.T) { // AT9
 	}
 
 	// Caught up: an empty, non-nil page, and the cursor stays put.
-	changes, next, more, err := s.Changes(ctx, since, 500)
+	changes, next, more, _, err := s.Changes(ctx, since, 500)
 	if err != nil || changes == nil || len(changes) != 0 || next != since || more {
 		t.Errorf("after last page: changes=%v next=%d more=%v err=%v; want [] %d false nil", changes, next, more, err, since)
 	}
@@ -325,7 +327,7 @@ func TestChanges_Paging(t *testing.T) { // AT9
 func TestChanges_InvalidLimit(t *testing.T) {
 	s := newTestStore(t)
 
-	if _, _, _, err := s.Changes(context.Background(), 0, 0); err == nil {
+	if _, _, _, _, err := s.Changes(context.Background(), 0, 0); err == nil {
 		t.Error("Changes with limit 0: want error, got nil")
 	}
 }
@@ -336,7 +338,7 @@ func TestChanges_EditedFileAppearsOnce(t *testing.T) { // I2
 	mustPut(t, s, "a.md", "v2", Precondition{BaseHash: hashOf("v1")})
 	mustPut(t, s, "a.md", "v3", Precondition{BaseHash: hashOf("v2")})
 
-	changes, _, _, err := s.Changes(context.Background(), 0, 500)
+	changes, _, _, _, err := s.Changes(context.Background(), 0, 500)
 	if err != nil {
 		t.Fatalf("Changes: %v", err)
 	}
@@ -607,5 +609,116 @@ func TestPut_PathConflict_CaseCollisionFirst(t *testing.T) { // I9, I7
 	var cc *CaseCollisionError
 	if !errors.As(err, &cc) || cc.ExistingPath != "F.md" {
 		t.Errorf("err = %v, want *CaseCollisionError{ExistingPath: F.md}", err)
+	}
+}
+
+var epochFormat = regexp.MustCompile(`^[0-9a-f]{32}$`)
+
+func epochOf(t *testing.T, s *Store) string {
+	t.Helper()
+
+	_, _, _, epoch, err := s.Changes(context.Background(), 0, 1)
+	if err != nil {
+		t.Fatalf("Changes: %v", err)
+	}
+
+	return epoch
+}
+
+// A v1 database (migration 0001 only) keeps its data on upgrade and gets a random epoch (I10).
+func TestMigrate_0002_UpgradesV1(t *testing.T) { // I10
+	ctx := context.Background()
+	path := filepath.Join(t.TempDir(), "v1.db")
+
+	v1, err := migrations.ReadFile("migrations/0001_init.sql")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	raw, err := sql.Open("sqlite", "file:"+path)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	hash := hashOf("one")
+	for _, q := range []string{
+		string(v1),
+		"PRAGMA user_version = 1",
+		"UPDATE meta SET seq = 1",
+		"INSERT INTO blobs (hash, data, size, touched) VALUES ('" + hash + "', 'one', 3, 1)",
+		"INSERT INTO files (path, hash, seq, device, updated) VALUES ('a.md', '" + hash + "', 1, 'd', 1)",
+	} {
+		if _, err := raw.Exec(q); err != nil {
+			t.Fatalf("build v1 db: %v", err)
+		}
+	}
+	if err := raw.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	s, err := Open(ctx, path)
+	if err != nil {
+		t.Fatalf("Open v1 db: %v", err)
+	}
+	t.Cleanup(func() { _ = s.Close() })
+
+	changes, next, _, epoch, err := s.Changes(ctx, 0, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(changes) != 1 || changes[0].Path != "a.md" || *changes[0].Hash != hash || next != 1 {
+		t.Errorf("data after upgrade = %+v next %d, want a.md at seq 1", changes, next)
+	}
+	if !epochFormat.MatchString(epoch) {
+		t.Errorf("epoch = %q, want 32 lowercase hex characters", epoch)
+	}
+}
+
+// Only a restore changes the epoch: writes, deletes, GC and a restart leave it alone (I10, AT19).
+func TestEpoch_StableAcrossWritesGCAndRestart(t *testing.T) { // I10, AT19
+	ctx := context.Background()
+	path := filepath.Join(t.TempDir(), "test.db")
+
+	s, err := Open(ctx, path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = s.Close() })
+
+	want := epochOf(t, s)
+	if !epochFormat.MatchString(want) {
+		t.Fatalf("epoch = %q, want 32 lowercase hex characters", want)
+	}
+
+	mustPut(t, s, "a.md", "one", Precondition{MustNotExist: true})
+	mustPut(t, s, "a.md", "two", Precondition{BaseHash: hashOf("one")})
+	if _, err := s.Delete(ctx, "a.md", "d", hashOf("two")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.GC(ctx, time.Now().Add(time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	if got := epochOf(t, s); got != want {
+		t.Errorf("epoch after put, delete and GC = %q, want %q", got, want)
+	}
+
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	s, err = Open(ctx, path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = s.Close() })
+
+	if got := epochOf(t, s); got != want {
+		t.Errorf("epoch after reopen = %q, want %q", got, want)
+	}
+}
+
+// Each database gets its own random epoch; a constant would make a restored copy look like the original (I10).
+func TestEpoch_DiffersBetweenDatabases(t *testing.T) { // I10
+	if a, b := epochOf(t, newTestStore(t)), epochOf(t, newTestStore(t)); a == b {
+		t.Errorf("two new databases share epoch %q", a)
 	}
 }

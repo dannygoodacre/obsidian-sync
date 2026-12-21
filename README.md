@@ -163,10 +163,16 @@ Don't use `sqlite3 .backup`: under steady writes it can restart indefinitely, an
    sudo rm -f /var/lib/syncd/vault.db-wal /var/lib/syncd/vault.db-shm
    ```
 
-3. Start syncd: `sudo systemctl start syncd`.
+3. Give the restored database a new epoch, so devices can tell it is a different history:
+
+   ```sh
+   sudo -u syncd sqlite3 /var/lib/syncd/vault.db "UPDATE meta SET epoch = lower(hex(randomblob(16)))"
+   ```
+
+4. Start syncd: `sudo systemctl start syncd`.
 
 > [!WARNING]
-> Restoring moves the server's seq backwards, and anything written after the backup is gone from the server. After a restore, every device must reset its sync state and do a full sync. A device that doesn't will silently miss edits, because its cursor is ahead of the server's seq. The server doesn't detect this yet.
+> Restoring moves the server's seq backwards, and anything written after the backup is gone from the server. For now, after a restore every device must reset its sync state and do a full sync. A device that doesn't will silently miss edits, because its cursor is ahead of the server's seq. Once the plugin supports the epoch, devices re-sync on their own.
 
 ## How this is built
 
