@@ -36,7 +36,7 @@ Status: draft v0.1 (2026-12-21). Scope: the TypeScript Obsidian plugin in `plugi
 | Device name | `data.json` | Required; sent as `X-Device-Id`, so it must meet api.md's rules (1–64 bytes, `0x21`–`0x7E`). Used in conflict copy names |
 | Token | `app.secretStorage` | Never written to `data.json`, a notice or the console (PI4) |
 
-Sync doesn't start until all three are set. A **Test connection** button calls `/healthz`, then `GET /v1/changes?since=0&limit=1`, and reports which step failed (unreachable, `401`, other).
+Sync doesn't start until all three are set. A **Test connection** button calls `/healthz`, then `GET /v1/changes?since=0&limit=1`, and reports which step failed (unreachable, `401`, other). A `/v1/changes` response with no `epoch` comes from a server older than 0.2.0, so it reports "server too old: needs 0.2.0 or later" rather than a malformed response.
 
 ## 3. Local state
 
