@@ -77,7 +77,7 @@ Mobile plugins run only while Obsidian is open; there is no background sync.
 | tombstone | changed | Keep the edit: push it as a create (`If-None-Match: *`) |
 | tombstone | missing | Drop the base |
 
-If a blob is `404`, the file changed again after the listing; end the pass without saving the cursor, and the next pass picks up the newer change. Save `cursor` only after every change in a page is applied and the state is saved (PI2).
+If a blob is `404`, the file changed again after the listing; end the pass without saving the cursor, and the next pass picks up the newer change. Save `cursor` at the last change applied, never past one that isn't, in the same save as the bases it covers (PI2). Usually that is the end of a page; a pass that stops partway through a page saves it at the last change it applied.
 
 **Push.** For each locally changed, new or deleted path:
 
