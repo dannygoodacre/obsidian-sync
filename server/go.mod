@@ -1,4 +1,4 @@
-module obsidian-sync
+module syncd
 
 go 1.27.4
 

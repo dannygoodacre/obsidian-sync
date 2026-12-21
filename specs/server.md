@@ -1,4 +1,4 @@
-# Obsidian Sync — Server spec
+# obsidian-syncd — Server spec
 
 Status: draft v0.3 (2026-12-21). Scope: the Go server in `server/`. Read [api.md](api.md) first: it is the contract this server implements, and its goal and non-goals apply here.
 

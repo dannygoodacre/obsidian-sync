@@ -8,7 +8,7 @@ import (
 	"net/http"
 	"strconv"
 
-	"obsidian-sync/internal/store"
+	"syncd/internal/store"
 )
 
 // GET /healthz -> 200 "ok", or 503 if the store's Ping fails.

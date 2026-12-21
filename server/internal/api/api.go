@@ -9,7 +9,7 @@ import (
 	"strings"
 	"time"
 
-	"obsidian-sync/internal/store"
+	"syncd/internal/store"
 )
 
 type Server struct {

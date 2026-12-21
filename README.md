@@ -1,4 +1,4 @@
-# obsidian-sync
+# obsidian-syncd
 
 Self-hosted sync for an Obsidian vault: a single Go binary backed by SQLite, plus an Obsidian plugin. Built for one user's devices over Tailscale.
 
@@ -94,7 +94,7 @@ sudo cat /etc/syncd.env   # the token, for the plugin
 
 ```ini
 [Unit]
-Description=obsidian-sync server
+Description=syncd, the obsidian-syncd server
 After=network.target
 
 [Service]

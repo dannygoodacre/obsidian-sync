@@ -21,7 +21,7 @@ import (
 	"testing"
 	"time"
 
-	"obsidian-sync/internal/store"
+	"syncd/internal/store"
 
 	_ "modernc.org/sqlite"
 )

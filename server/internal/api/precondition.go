@@ -6,7 +6,7 @@ import (
 	"net/http"
 	"strings"
 
-	"obsidian-sync/internal/store"
+	"syncd/internal/store"
 )
 
 var (

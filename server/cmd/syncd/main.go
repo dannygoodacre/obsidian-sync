@@ -13,8 +13,8 @@ import (
 	"syscall"
 	"time"
 
-	"obsidian-sync/internal/api"
-	"obsidian-sync/internal/store"
+	"syncd/internal/api"
+	"syncd/internal/store"
 )
 
 const gcInterval = 24 * time.Hour
