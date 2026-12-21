@@ -349,6 +349,8 @@ func (s *Store) Delete(ctx context.Context, path, device, baseHash string) (int6
 // Changes returns up to limit rows with seq > since, ascending, and the vault epoch.
 // next is the last returned seq (or since if none); more is true if rows remain.
 // The epoch and rows can be read separately: the epoch only changes while syncd is stopped (I10).
+// shortcut: no test can show the two reads are consistent, because nothing changes the epoch while
+// syncd runs; if anything ever does (a restore endpoint, say), read both in one statement or read transaction.
 func (s *Store) Changes(ctx context.Context, since int64, limit int) (changes []Change, next int64, more bool, epoch string, err error) {
 	if limit <= 0 {
 		return nil, 0, false, "", fmt.Errorf("changes: limit must be positive, got %d", limit)
