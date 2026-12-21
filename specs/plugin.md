@@ -118,12 +118,12 @@ Obsidian's rename event becomes a push of the new path and a delete of the old o
 
 - Plugin releases are cut by release-please as the `plugin` component. Tags are the bare version (`0.1.0`: no component, no `v`), because Obsidian requires the tag, release name and `manifest.json` version to match.
 - CI builds `main.js` and attaches it with `manifest.json` to the release.
-- Server releases are marked pre-release, because BRAT installs the release with the highest version across the whole repo (it reads `server-v0.2.0` as `0.2.0`).
+- The release name is the bare version too. release-please names a release `<component>: v<version>` when the component is in the tag, otherwise `v<version>`; `include-v-in-release-name: false` drops the `v` (release-please 17.13.1, `buildRelease` in `src/strategies/base.ts`), so no workflow step renames it.
+- Server releases are marked pre-release, because BRAT installs the release with the highest version across the whole repo (it reads `server-v0.2.0` as `0.2.0`). release-please's `prerelease: true` only sets the GitHub pre-release flag, and only for versions with a pre-release suffix or major 0 (`src/manifest.ts`); it doesn't change the version scheme. So a server `1.0.0` would be published as a full release: revisit before the server reaches 1.0.
 - Install on each device with BRAT, from this repo.
 
 **To verify in P1, before relying on it:**
 - A normal BRAT install ignores pre-releases. Its lookup function defaults to excluding them, but the install path's argument wasn't traced.
-- The release name release-please gives a bare-tagged release.
 - Where `app.secretStorage` keeps secrets on Linux and iOS.
 - Which event fires when the app returns to the foreground on iOS.
 - Whether renaming a folder fires one rename event per file.
