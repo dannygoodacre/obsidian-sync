@@ -1,16 +1,21 @@
 // Typed client for api.md. It imports nothing from Obsidian: requests go through a Transport,
 // which is requestUrl inside Obsidian and Node's fetch in the integration tests.
 
+import { sha256Hex } from './sync/hash';
+
 export interface HttpRequest {
 	url: string;
 	method: 'GET';
 	headers: Record<string, string>;
 }
 
+// The body as bytes, because blobs are files, not text; JSON and error bodies are decoded here.
 export interface HttpResponse {
 	status: number;
-	text: string;
+	body: ArrayBuffer;
 }
+
+const text = (res: HttpResponse): string => new TextDecoder().decode(res.body);
 
 // Rejects only when no response arrived (DNS, refused connection, TLS); any status resolves.
 export type Transport = (request: HttpRequest) => Promise<HttpResponse>;
@@ -85,7 +90,7 @@ function parseJson(text: string): unknown {
 // Every 4xx/5xx carries api.md's error body; anything else is malformed, with the status kept
 // so the user still sees what came back (a proxy's 502 page, say).
 function errorResult(res: HttpResponse): { ok: false; error: ApiError } {
-	const body = parseJson(res.text);
+	const body = parseJson(text(res));
 	if (isRecord(body) && typeof body.error === 'string' && typeof body.message === 'string') {
 		return { ok: false, error: { kind: 'status', status: res.status, code: body.error, message: body.message } };
 	}
@@ -118,7 +123,7 @@ export class ApiClient {
 		if (!sent.ok) return sent;
 		const res = sent.value;
 		if (res.status !== 200) return errorResult(res);
-		if (res.text !== 'ok') return { ok: false, error: { kind: 'malformed', status: 200, detail: 'body is not "ok"' } };
+		if (text(res) !== 'ok') return { ok: false, error: { kind: 'malformed', status: 200, detail: 'body is not "ok"' } };
 		return { ok: true, value: null };
 	}
 
@@ -128,13 +133,27 @@ export class ApiClient {
 		if (!sent.ok) return sent;
 		const res = sent.value;
 		if (res.status !== 200) return errorResult(res);
-		const body = parseJson(res.text);
+		const body = parseJson(text(res));
 		// Servers before 0.2.0 answer without an epoch; saying so beats "malformed".
 		if (isRecord(body) && !('epoch' in body)) return { ok: false, error: { kind: 'too_old' } };
 		if (!isChangesPage(body)) {
 			return { ok: false, error: { kind: 'malformed', status: 200, detail: 'unexpected /v1/changes body' } };
 		}
 		return { ok: true, value: body };
+	}
+
+	// null is a 404: the blob was pruned after the listing, so the file changed again. The bytes
+	// are checked against the hash asked for, so a corrupt or wrong body is never written.
+	async blob(hash: string): Promise<Result<ArrayBuffer | null>> {
+		const sent = await this.send(`/v1/blobs/${hash}`, true); // lowercase hex: nothing to encode
+		if (!sent.ok) return sent;
+		const res = sent.value;
+		if (res.status === 404) return { ok: true, value: null };
+		if (res.status !== 200) return errorResult(res);
+		if ((await sha256Hex(res.body)) !== hash) {
+			return { ok: false, error: { kind: 'malformed', status: 200, detail: `blob ${hash} doesn't match its hash` } };
+		}
+		return { ok: true, value: res.body };
 	}
 }
 
@@ -154,16 +173,20 @@ export async function testConnection(transport: Transport, conn: Connection): Pr
 export function describeConnection(result: ConnectionResult): string {
 	if (result.ok) return 'Connected to syncd.';
 	const step = result.step === 'healthz' ? 'Health check' : 'Changes check';
-	const e = result.error;
+	return `${step} failed: ${describeError(result.error)}`;
+}
+
+// The same rule: only the error's own fields, never the Connection (PI4).
+export function describeError(e: ApiError): string {
 	switch (e.kind) {
 		case 'unreachable':
-			return `${step} failed: server unreachable (${e.detail}).`;
+			return `server unreachable (${e.detail}).`;
 		case 'status':
-			if (e.status === 401) return `${step} failed: 401 unauthorized, check the token.`;
-			return `${step} failed: HTTP ${e.status} ${e.code}: ${e.message}`;
+			if (e.status === 401) return '401 unauthorized, check the token.';
+			return `HTTP ${e.status} ${e.code}: ${e.message}`;
 		case 'malformed':
-			return `${step} failed: malformed response (HTTP ${e.status}: ${e.detail}).`;
+			return `malformed response (HTTP ${e.status}: ${e.detail}).`;
 		case 'too_old':
-			return `${step} failed: server too old: needs 0.2.0 or later.`;
+			return 'server too old: needs 0.2.0 or later.';
 	}
 }

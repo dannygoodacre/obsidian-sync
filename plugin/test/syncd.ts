@@ -65,6 +65,6 @@ export async function startSyncd(): Promise<Syncd> {
 export function fetchTransport(origin: string, target: string): Transport {
 	return async (req) => {
 		const res = await fetch(req.url.replace(origin, target), { method: req.method, headers: req.headers });
-		return { status: res.status, text: await res.text() };
+		return { status: res.status, body: await res.arrayBuffer() };
 	};
 }

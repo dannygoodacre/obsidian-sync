@@ -9,12 +9,13 @@ const page = { changes: [{ path: 'n.md', hash, seq: 1 }, { path: 'd.md', hash: n
 // Canned responses per path, standing in for the network only: the shape checks are the code under test.
 function canned(routes: Record<string, HttpResponse>): Transport {
 	return (req) => {
-		const res = routes[new URL(req.url).pathname];
-		return res ? Promise.resolve(res) : Promise.reject(new Error('no route'));
+		const r = routes[new URL(req.url).pathname];
+		return r ? Promise.resolve(r) : Promise.reject(new Error('no route'));
 	};
 }
-const json = (status: number, body: unknown): HttpResponse => ({ status, text: JSON.stringify(body) });
-const okHealth = { status: 200, text: 'ok' };
+const res = (status: number, text: string): HttpResponse => ({ status, body: new TextEncoder().encode(text).buffer });
+const json = (status: number, body: unknown): HttpResponse => res(status, JSON.stringify(body));
+const okHealth = res(200, 'ok');
 
 test('a valid /v1/changes page is returned typed', async () => {
 	const client = new ApiClient(canned({ '/v1/changes': json(200, page) }), conn);
@@ -60,20 +61,20 @@ test('malformed /v1/changes bodies are rejected', async () => {
 		const client = new ApiClient(canned({ '/v1/changes': json(200, body) }), conn);
 		expect(await client.changes(0), JSON.stringify(body)).toMatchObject({ ok: false, error: { kind: 'malformed' } });
 	}
-	const notJson = new ApiClient(canned({ '/v1/changes': { status: 200, text: '{' } }), conn);
+	const notJson = new ApiClient(canned({ '/v1/changes': res(200, '{') }), conn);
 	expect(await notJson.changes(0)).toMatchObject({ ok: false, error: { kind: 'malformed' } });
 });
 
 test('malformed /healthz responses are rejected', async () => {
-	for (const res of [{ status: 200, text: 'nope' }, { status: 503, text: 'down' }, json(503, { error: 1, message: 'x' })]) {
-		const client = new ApiClient(canned({ '/healthz': res }), conn);
-		expect(await client.healthz()).toMatchObject({ ok: false, error: { kind: 'malformed', status: res.status } });
+	for (const r of [res(200, 'nope'), res(503, 'down'), json(503, { error: 1, message: 'x' })]) {
+		const client = new ApiClient(canned({ '/healthz': r }), conn);
+		expect(await client.healthz()).toMatchObject({ ok: false, error: { kind: 'malformed', status: r.status } });
 	}
 });
 
 test('error bodies are parsed into a typed status error', async () => {
-	const res = json(503, { error: 'unavailable', message: 'db down' });
-	const result = await testConnection(canned({ '/healthz': res }), conn);
+	const down = json(503, { error: 'unavailable', message: 'db down' });
+	const result = await testConnection(canned({ '/healthz': down }), conn);
 	expect(result).toEqual({
 		ok: false,
 		step: 'healthz',
