@@ -1,6 +1,6 @@
 # Obsidian Sync — API contract
 
-Status: draft v0.3 (2026-12-21). This is the contract between the server ([server.md](server.md)) and the Obsidian plugin ([plugin.md](plugin.md)). A change here can break both sides, so treat every change as a possible breaking change and update both implementations together.
+Status: draft v0.3 (2026-12-21), implemented by server 0.2.0 and later. The draft number counts revisions of this document and is separate from server and plugin release versions. This is the contract between the server ([server.md](server.md)) and the Obsidian plugin ([plugin.md](plugin.md)). A change here can break both sides, so treat every change as a possible breaking change and update both implementations together.
 
 ## 1. Goal
 
