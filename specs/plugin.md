@@ -1,5 +1,169 @@
 # Obsidian Sync — Plugin spec
 
-Status: not started. Scope: the TypeScript Obsidian plugin in `plugin/`. Read [api.md](api.md) first: it is the contract this plugin consumes, and its goal and non-goals apply here.
+Status: draft v0.1 (2026-12-21). Scope: the TypeScript Obsidian plugin in `plugin/`. Read [api.md](api.md) first: it is the contract this plugin consumes, and its goal and non-goals apply here.
 
-To be written before plugin work starts. It will cover the sync loop (`/v1/changes` cursor handling), conflict copies, renames (including case-only renames), local state, and the plugin's release and tag scheme.
+## 1. Decisions
+
+| Decision | Reason |
+|---|---|
+| TypeScript only, bundled with esbuild, type-checked with `tsc` (`strict`), linted with type-aware eslint and `eslint-plugin-obsidianmd` | The setup of Obsidian's sample plugin template, tightened: see "TypeScript only" and "No `any`" below |
+| Vitest for tests | Fast, TypeScript-native, no Obsidian runtime needed |
+| All HTTP through Obsidian's `requestUrl` | It isn't subject to CORS, which matters on mobile |
+| Sync engine behind a small `Vault` interface | Unit tests use an in-memory vault; only `main.ts` touches Obsidian's API |
+| No runtime dependencies | Hashing (`crypto.subtle`) and HTTP (`requestUrl`) are built in |
+| `minAppVersion` 1.11.4 | The first version with `app.secretStorage` |
+| Whole-file transfers, pull before push in every pass | Matches the API; pulling first turns most conflicts into a clean `If-Match` |
+
+**Allowed dependencies (all dev-only):** `obsidian`, `typescript`, `esbuild`, `eslint`, `@eslint/js`, `typescript-eslint`, `eslint-plugin-obsidianmd`, `globals`, `jiti`, `@types/node`, `vitest`. Ask before adding any other.
+
+**Conventions:**
+- Run npm commands from `plugin/`.
+- Before calling a task done: `npm run lint`, `npm run build` (which runs `tsc`) and `npm test` pass.
+- Integration tests start a real `syncd` built from `server/` and don't mock the API. Unit tests use the in-memory `Vault`.
+
+**TypeScript only.** Every source, test, build and config file in `plugin/` is `.ts` or `.mts`. The only JavaScript is the generated `main.js`: it is gitignored and attached to releases. The build config is `esbuild.config.mts`, run by Node's built-in type stripping, so CI pins a Node version that has it (23.6 or later). `tsconfig.json` sets `strict: true` and `allowJs: false`. CI fails if any `.js`, `.mjs` or `.cjs` file is tracked in `plugin/`.
+
+**No `any`.**
+- eslint runs with type information. `@typescript-eslint/no-explicit-any` and the `no-unsafe-*` rules (`assignment`, `member-access`, `call`, `return`, `argument`) are errors, so `any` coming from a library can't spread either. Examples are `requestUrl(...).json`, `JSON.parse` and `loadData()`.
+- Take such values as `unknown` and narrow them where they enter. `api.ts` checks every response's shape before the engine sees it, and the settings loader does the same for `data.json`.
+- If an `any` really can't be avoided, it gets `// eslint-disable-next-line <rule> -- <why>`. CI fails on any `eslint-disable` comment without a `-- <why>`, and `reportUnusedDisableDirectives` is an error, so stale disables don't pile up.
+
+## 2. Settings
+
+| Setting | Stored in | Rule |
+|---|---|---|
+| Server URL | `data.json` | `https://` only, e.g. `https://<host>.<tailnet>.ts.net` |
+| Device name | `data.json` | Required; sent as `X-Device-Id`, so it must meet api.md's rules (1–64 bytes, `0x21`–`0x7E`). Used in conflict copy names |
+| Token | `app.secretStorage` | Never written to `data.json`, a notice or the console (PI4) |
+
+Sync doesn't start until all three are set. A **Test connection** button calls `/healthz`, then `GET /v1/changes?since=0&limit=1`, and reports which step failed (unreachable, `401`, other).
+
+## 3. Local state
+
+One object in `data.json`, saved with `saveData` at most every 5 s and at the end of each sync pass:
+
+- `epoch`: the server epoch the cursor belongs to.
+- `cursor`: the last `next` fully applied (PI2).
+- `files`: for each synced path, the **base**: the hash both sides last agreed on, plus the local `mtime` and `size` when it was recorded, so unchanged files aren't re-hashed.
+- `skipped`: paths left out of sync and why (`too_large`, `case_collision`, `path_conflict`).
+
+A file is **locally changed** if its current hash differs from its base, **new** if it has no base, and **locally deleted** if it has a base but no file.
+
+## 4. Sync triggers
+
+- A local create, modify, delete or rename schedules a push of that path 2 s after the last event for it.
+- A full pass runs every 60 s while Obsidian is open, when the plugin loads, and when the app returns to the foreground.
+- Only one pass runs at a time (PI3). A trigger during a pass runs one more pass after it.
+
+Mobile plugins run only while Obsidian is open; there is no background sync.
+
+## 5. A sync pass
+
+**Pull.** Call `GET /v1/changes?since=<cursor>` until `more` is false. If the epoch differs from the saved one, or `next < since`, stop and run reconciliation (§7). For each change:
+
+| Remote | Local | Action |
+|---|---|---|
+| hash = base | any | Nothing to pull (a local change is pushed later) |
+| new hash | unchanged or missing | Download the blob, write the file, set the base |
+| new hash | changed or new | Conflict (§6) |
+| tombstone | unchanged | Move the file to Obsidian's trash, drop the base |
+| tombstone | changed | Keep the edit: push it as a create (`If-None-Match: *`) |
+| tombstone | missing | Drop the base |
+
+If a blob is `404`, the file changed again after the listing; end the pass without saving the cursor, and the next pass picks up the newer change. Save `cursor` only after every change in a page is applied and the state is saved (PI2).
+
+**Push.** For each locally changed, new or deleted path:
+
+| Local | Request | Result |
+|---|---|---|
+| changed | `PUT` with `If-Match: "<base>"` | `200`: set the base |
+| new | `PUT` with `If-None-Match: *` | `201`: set the base |
+| deleted | `DELETE` with `If-Match: "<base>"` | `200` or `404`: drop the base |
+
+- `412` on a PUT: if `current_hash` equals the hash sent, the write already happened (api.md client rule), so set the base. Otherwise it's a conflict (§6).
+- `412` on a DELETE: someone changed the file, and an edit beats a delete, so download the server's version and set the base.
+- `409 case_collision` or `path_conflict`, or `413 too_large`: add to `skipped`, show one notice naming the file, and carry on. A skipped path is retried when it next changes locally.
+- A network error or `5xx` leaves the path queued for the next pass.
+
+The base changes only after the server confirms a write or a download completes (PI5).
+
+## 6. Conflicts
+
+The server's version keeps the path. The local version is saved as `<name> (conflict <device> <YYYY-MM-DD HHmm>)<.ext>` in the same folder, using local time. If that name is taken, ` 2`, ` 3` and so on are added before the extension. The copy is pushed as a new file, then the server's version is downloaded to the original path. No local content is lost (PI1).
+
+## 7. First link and epoch change
+
+On first link (no saved epoch) or an epoch change, discard `cursor` and the bases and pull from `since=0`. Then compare per path:
+
+| Server | Device | Action |
+|---|---|---|
+| live, same hash | file | Set the base |
+| live | no file | Download |
+| no row | file | Push as new |
+| live, different hash | file | Conflict (§6) |
+| tombstone | file | Add to the **deleted elsewhere** list |
+| tombstone | no file | Nothing |
+
+The **deleted elsewhere** list is one modal. Each file gets "delete here" (Obsidian's trash) or "keep and upload", plus "do the same for all". Sync carries on for other paths while the modal is open; listed paths wait for an answer.
+
+## 8. Renames
+
+Obsidian's rename event becomes a push of the new path and a delete of the old one, in the order api.md requires: a create then a delete, except a case-only rename or a file-to-folder change, which deletes first. The two steps aren't atomic. If the second fails it is retried; the worst case is a duplicate the user deletes.
+
+## 9. Release
+
+- Plugin releases are cut by release-please as the `plugin` component. Tags are the bare version (`0.1.0`: no component, no `v`), because Obsidian requires the tag, release name and `manifest.json` version to match.
+- CI builds `main.js` and attaches it with `manifest.json` to the release.
+- Server releases are marked pre-release, because BRAT installs the release with the highest version across the whole repo (it reads `server-v0.2.0` as `0.2.0`).
+- Install on each device with BRAT, from this repo.
+
+**To verify in P1, before relying on it:**
+- A normal BRAT install ignores pre-releases. Its lookup function defaults to excluding them, but the install path's argument wasn't traced.
+- The release name release-please gives a bare-tagged release.
+- Where `app.secretStorage` keeps secrets on Linux and iOS.
+- Which event fires when the app returns to the foreground on iOS.
+- Whether renaming a folder fires one rename event per file.
+
+## 10. Project layout
+
+```
+plugin/manifest.json        Obsidian manifest; version bumped by release-please
+plugin/src/main.ts          Plugin entry: settings tab, triggers, Obsidian Vault adapter
+plugin/src/sync/            Engine: pull, push, conflicts, reconciliation (no Obsidian imports)
+plugin/src/api.ts           Typed client for api.md over requestUrl
+plugin/test/                Vitest: unit tests on the in-memory vault, integration tests against syncd
+```
+
+## 11. Invariants
+
+- **PI1.** The plugin never overwrites, trashes or deletes local content that isn't already on the server. A changed file is saved as a conflict copy or pushed first.
+- **PI2.** `cursor` advances only after every change up to it has been applied and the state saved.
+- **PI3.** At most one sync pass runs at a time.
+- **PI4.** The token is stored only in `app.secretStorage` and is never logged or shown.
+- **PI5.** A base changes only when the server confirms a write, or a download of that hash completes.
+
+## 12. Milestones
+
+Each milestone ends with every acceptance test for it passing.
+
+- [ ] **P1: Scaffold.** Project, CI, settings, Test connection, release pipeline, and a BRAT install on Linux and iPhone. Settles the "verify in P1" list in §9.
+- [ ] **P2: Pull.** Local state, the pull half of §5 for a device with no local changes, and first link into an empty vault.
+- [ ] **P3: Push.** Triggers, the push half of §5, conflicts, renames and skipped files.
+- [ ] **P4: First link and hardening.** §7 reconciliation (including an epoch change), the deleted-elsewhere modal, and syncing the real vault between the desktop and the iPhone.
+
+## 13. Acceptance tests
+
+Given / When / Then, against a real `syncd`. Each becomes at least one test, which cites the test's ID. IDs are stable: never renumber or reuse one.
+
+- **PAT1. Connection:** given valid settings, Test connection reports success; given a wrong token, it reports `401` without showing the token.
+- **PAT2. Pull:** given a server with files and tombstones and an empty device, after one pass the device holds exactly the live files.
+- **PAT3. Cursor:** given a pass that fails partway, the saved cursor is at or before the first unapplied change, and the next pass completes the sync.
+- **PAT4. Push:** given a local create, edit and delete, after one pass the server has each change and every base matches.
+- **PAT5. Conflict:** given devices A and B both editing `n.md`, after both sync, both hold the same `n.md` (the first push) and the same conflict copy of the other version.
+- **PAT6. Edit beats delete:** given A deletes `n.md` while B edits it, after both sync, both hold B's version.
+- **PAT7. Lost response:** given a create whose `201` was lost, the retry's `412` with a matching `current_hash` is treated as success, with no conflict copy.
+- **PAT8. Renames:** a rename, a case-only rename and a file-to-folder change each arrive on another device as the same rename.
+- **PAT9. Skipped:** a file over `SYNC_MAX_BYTES` is skipped with a notice, and every other file still syncs.
+- **PAT10. First link:** given different files on device and server, reconciliation applies §7's table and loses no content.
+- **PAT11. Epoch change:** given a server restored with a new epoch, the next pass reconciles instead of trusting the cursor, and no local edit is lost.
+- **PAT12. Deleted elsewhere:** given a local file whose path is tombstoned, first link lists it in the modal and changes nothing until the user answers.

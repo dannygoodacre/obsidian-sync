@@ -18,6 +18,7 @@ The specs are the source of truth. If code and spec disagree, stop and ask which
 
 ## Conventions
 
+- Plugin conventions (tooling, allowed dependencies, checks) are in plugin.md §1.
 - Go version: whatever `server/go.mod` says.
 - Run Go commands from `server/`.
 - Before calling a task done: `gofmt -l .` prints nothing, and `go vet ./...` and `go test ./...` pass. CI also runs `go test -race ./...`.
