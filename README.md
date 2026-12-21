@@ -11,7 +11,8 @@ In development, not yet usable.
 | Server: store (M1) | Done |
 | Server: HTTP API (M2) | Done |
 | Server: config, shutdown, GC ticker (M3) | Done |
-| Plugin | Not started |
+| Plugin: settings and Test connection (P1) | Done |
+| Plugin: sync (P2–P4) | Not started |
 
 ## Repository layout
 
@@ -129,12 +130,22 @@ syncd listens on `127.0.0.1` only. Tailscale Serve proxies it to your tailnet ov
 sudo tailscale serve --bg 8080
 ```
 
-The [Tailscale docs](https://tailscale.com/kb/1242/tailscale-serve) say only `http://127.0.0.1` targets are supported, which is syncd's default. `--bg` keeps the config across reboots. To check it, or to turn it off:
+The [Tailscale docs](https://tailscale.com/kb/1242/tailscale-serve) say only `http://127.0.0.1` targets are supported, which is syncd's default. `--bg` keeps the config across reboots. syncd is then at `https://<host>.<tailnet>.ts.net`.
+
+If the machine already serves something else over HTTPS (port 443), give syncd its own port instead, so it doesn't replace that service. syncd is then at `https://<host>.<tailnet>.ts.net:8443`:
+
+```sh
+sudo tailscale serve --bg --https=8443 8080
+```
+
+To check the config, or to turn off only syncd's part of it:
 
 ```sh
 tailscale serve status
-sudo tailscale serve reset   # removes all Serve config on this machine
+sudo tailscale serve --https=443 off    # or --https=8443, whichever port syncd uses
 ```
+
+`tailscale serve reset` removes every Serve config on the machine, including other services'.
 
 ### Back up
 
