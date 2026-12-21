@@ -24,3 +24,7 @@ go.work.sum
 .DS_Store
 *.swp
 .env
+
+# Obsidian plugin
+plugin/node_modules/
+plugin/main.js
