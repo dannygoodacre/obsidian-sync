@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.2.0](https://github.com/dannygoodacre/obsidian-sync/compare/server-v0.1.0...server-v0.2.0) (2026-12-21)
+
+
+### Features
+
+* **api:** return a vault epoch from /v1/changes ([#43](https://github.com/dannygoodacre/obsidian-sync/issues/43)) ([3f2c6ee](https://github.com/dannygoodacre/obsidian-sync/commit/3f2c6ee59f727cc41d34219aebec4d98cfb39d59fa27665498dae83ece41f0c9))
+
 ## 0.1.0 (2026-12-21)
 
 First release of syncd, the sync server. It keeps one Obsidian vault in a single SQLite file and serves the HTTP API from `specs/api.md` to your devices over Tailscale, using one shared token. To build, configure, run it as a service and back it up, follow "Running the server" in the README. The Obsidian plugin isn't out yet, so this release is for setting up and testing the server. It doesn't sync a vault on its own yet.
