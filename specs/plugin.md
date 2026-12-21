@@ -12,7 +12,7 @@ Status: draft v0.1 (2026-12-21). Scope: the TypeScript Obsidian plugin in `plugi
 | Sync engine behind a small `Vault` interface | Unit tests use an in-memory vault; only `main.ts` touches Obsidian's API |
 | No runtime dependencies | Hashing (`crypto.subtle`) and HTTP (`requestUrl`) are built in |
 | Plugin id `syncd`, name "Syncd" | Obsidian forbids "obsidian" in a plugin's id and name. Matching the server binary makes the pair read as one product, and both were free in the community directory (2026-12-21) |
-| `minAppVersion` 1.11.4 | The first version with `app.secretStorage` |
+| `minAppVersion` 1.13.2 | The first version with the declarative settings API's `secret` control, which keeps the token in `app.secretStorage` (2026-12-21). The declarative API also puts the settings in Obsidian's settings search |
 | Whole-file transfers, pull before push in every pass | Matches the API; pulling first turns most conflicts into a clean `If-Match` |
 
 **Allowed dependencies (all dev-only):** `obsidian`, `typescript`, `esbuild`, `eslint`, `@eslint/js`, `typescript-eslint`, `eslint-plugin-obsidianmd`, `globals`, `jiti`, `@types/node`, `vitest`. Ask before adding any other.
@@ -36,7 +36,9 @@ Status: draft v0.1 (2026-12-21). Scope: the TypeScript Obsidian plugin in `plugi
 |---|---|---|
 | Server URL | `data.json` | `https://` only, e.g. `https://<host>.<tailnet>.ts.net` |
 | Device name | `data.json` | Required; sent as `X-Device-Id`, so it must meet api.md's rules (1–64 bytes, `0x21`–`0x7E`). Used in conflict copy names |
-| Token | `app.secretStorage` | Never written to `data.json`, a notice or the console (PI4) |
+| Token | `app.secretStorage` | `data.json` stores only the name of a secret in `app.secretStorage`, chosen through Obsidian's secret UI, never the token. The token is never written to `data.json`, a notice or the console (PI4) |
+
+An invalid server URL or device name is shown under the field and not saved, and the token is never displayed (2026-12-21). Values read from `data.json` are checked again, since they may predate a rule.
 
 Sync doesn't start until all three are set. A **Test connection** button calls `/healthz`, then `GET /v1/changes?since=0&limit=1`, and reports which step failed (unreachable, `401`, other). A `/v1/changes` response with no `epoch` comes from a server older than 0.2.0, so it reports "server too old: needs 0.2.0 or later" rather than a malformed response.
 
@@ -133,7 +135,7 @@ plugin/manifest.json        Obsidian manifest; version bumped by release-please
 plugin/src/main.ts          Plugin entry: settings tab, triggers, Obsidian Vault adapter
 plugin/src/sync/            Engine: pull, push, conflicts, reconciliation (no Obsidian imports)
 plugin/src/api.ts           Typed client for api.md over requestUrl
-plugin/src/settings.ts      Settings in data.json and the token in app.secretStorage (no Obsidian imports)
+plugin/src/settings.ts      Settings in data.json; reads the token from app.secretStorage (no Obsidian imports)
 plugin/test/                Vitest: unit tests on the in-memory vault, integration tests against syncd
 ```
 
