@@ -133,6 +133,7 @@ plugin/manifest.json        Obsidian manifest; version bumped by release-please
 plugin/src/main.ts          Plugin entry: settings tab, triggers, Obsidian Vault adapter
 plugin/src/sync/            Engine: pull, push, conflicts, reconciliation (no Obsidian imports)
 plugin/src/api.ts           Typed client for api.md over requestUrl
+plugin/src/settings.ts      Settings in data.json and the token in app.secretStorage (no Obsidian imports)
 plugin/test/                Vitest: unit tests on the in-memory vault, integration tests against syncd
 ```
 

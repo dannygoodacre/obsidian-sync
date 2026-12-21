@@ -28,4 +28,9 @@ export default defineConfig(
 			'@typescript-eslint/no-unsafe-argument': 'error',
 		},
 	},
+	{
+		// Tests run in Node, where requestUrl doesn't exist: they reach syncd with Node's fetch.
+		files: ['test/**/*.ts'],
+		rules: { 'no-restricted-globals': 'off' },
+	},
 );
