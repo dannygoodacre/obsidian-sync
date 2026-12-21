@@ -106,7 +106,27 @@ Before changing any sync logic, ask: *what does a device that was offline see on
 
 - **Requests:** one line per request, at Info, written by middleware that wraps the whole server outside auth, so `401`s and the router's own `404`/`405`s are logged too. Fields: `method`, `path` (decoded, as the router sees it), `status` (an implicit `200` is logged as `200`), `duration_ms`, and `device` (the `X-Device-Id` header, only if it is a valid device ID, since the header is unauthenticated). A handler that panics is logged with status `500`. The middleware never changes a response.
 - **Never logged:** the `Authorization` header, the token, query strings or request and response bodies.
-- Startup, shutdown and GC are logged too.
+- Startup, shutdown and GC are logged too. The startup line has the listen address, DB path, max bytes and blob retention.
+
+### HTTP server
+
+`ReadHeaderTimeout` 10s and `IdleTimeout` 120s. There's no `ReadTimeout` or `WriteTimeout`, so slow uploads of up to `SYNC_MAX_BYTES` still complete. It's reachable only over the tailnet.
+
+### Shutdown
+
+On SIGINT or SIGTERM:
+
+1. Stop accepting new connections.
+2. Wait up to `SYNC_SHUTDOWN_TIMEOUT` for in-flight requests.
+3. Stop the GC loop.
+4. Close the store.
+5. Exit `0`.
+
+If the timeout expires, close the remaining connections, log a warning, still close the store, and exit `1`. A second SIGINT or SIGTERM during the wait does the same straight away. A write that's cut off is rolled back by SQLite, and the client retries. The store is closed only once every handler has returned and the GC loop has stopped. A request that reaches syncd after the wait has ended gets `503 unavailable` (JSON error body, message `shutting down`).
+
+A SIGINT or SIGTERM that arrives while syncd is still starting (before it listens, e.g. during the store open) is a clean stop: log `shutting down` and exit `0`. An open or listen failure with no signal still exits `1`.
+
+Exit codes: `0` clean shutdown; `1` runtime failure (shutdown timeout expired or cut short, store failed to open, listen failed); `2` invalid config, before the DB is opened.
 
 ## 7. Project layout
 
@@ -157,6 +177,7 @@ Given / When / Then. Each becomes at least one Go test, which cites the test's I
 - **AT15. Config:** given invalid values (`SYNC_MAX_BYTES=abc`, `0` or `-1`; `SYNC_BLOB_RETENTION=1d`, `0s` or `-1h`; `SYNC_SHUTDOWN_TIMEOUT=x`; no token; a 31-byte token; a token containing whitespace), syncd refuses to start with an error naming the variable. Given only a valid token, every other value is its default.
 - **AT16. Request log:** when a client makes a request, one log line records the method, path, status, duration and device ID, and the token never appears in the log. That includes a `401` with a wrong token.
 - **AT17. GC schedule:** GC runs once at start, then on every tick. A failing run is logged and doesn't stop later runs. After the context is cancelled, the loop returns and no further run starts.
+- **AT18. Graceful shutdown:** given an in-flight request when shutdown starts, it completes with its normal response, new connections are refused, and the store is closed after it. Given a request still running when the timeout expires, shutdown still completes and closes the store.
 
 ## 10. Decisions log
 
