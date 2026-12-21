@@ -126,7 +126,7 @@ If the timeout expires, close the remaining connections, log a warning, still cl
 
 A SIGINT or SIGTERM that arrives while syncd is still starting (before it listens, e.g. during the store open) is a clean stop: log `shutting down` and exit `0`. An open or listen failure with no signal still exits `1`.
 
-Exit codes: `0` clean shutdown; `1` runtime failure (shutdown timeout expired or cut short, store failed to open, listen failed); `2` invalid config, before the DB is opened.
+Exit codes: `0` clean shutdown; `1` runtime failure (shutdown timeout expired or cut short, store failed to open or close, listen failed); `2` invalid config, before the DB is opened.
 
 ## 7. Project layout
 
@@ -147,7 +147,7 @@ Each milestone ends with every acceptance test for it passing.
 
 - [x] **M1: Store.** Schema, migrations, `Put`, `Delete`, `Changes`, `GetBlob`. Covers I1–I6 and I8.
 - [x] **M2: API.** Routes, auth, path normalisation, error format. Covers I7, I9 and all of api.md §4.
-- [ ] **M3: Operable.** Config, graceful shutdown, GC ticker, `/healthz`, and a README covering:
+- [x] **M3: Operable.** Config, graceful shutdown, GC ticker, `/healthz`, and a README covering:
   1. Generate a token: `openssl rand -hex 32`
   2. Run: `SYNC_TOKEN=<token> ./syncd`
   3. Expose on the tailnet: `tailscale serve --bg 8080` (check the syntax against `tailscale serve --help`)
