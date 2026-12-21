@@ -55,6 +55,11 @@ jobs:
           node-version: 24 # the major in plugin/package.json engines
           cache: npm
           cache-dependency-path: plugin/package-lock.json
+      # The integration tests build syncd from server/ and run against it.
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: server/go.mod
+          cache-dependency-path: server/go.sum
       - run: npm ci
       - run: npm run lint
       - run: npm run build

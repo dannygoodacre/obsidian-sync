@@ -12,8 +12,9 @@ test('manifest.json and package.json have the same version', () => {
 	expect(version('manifest.json')).toBe(version('package.json'));
 });
 
-// app.secretStorage, where the token lives, first shipped in Obsidian 1.11.4.
-test('minAppVersion allows app.secretStorage', () => {
+// 1.13.2 is the first version with the declarative settings API's `secret` control, which the
+// token setting uses.
+test('minAppVersion allows the secret settings control', () => {
 	const manifest: unknown = JSON.parse(readFileSync(new URL('../manifest.json', import.meta.url), 'utf8'));
-	expect(manifest).toMatchObject({ minAppVersion: '1.11.4' });
+	expect(manifest).toMatchObject({ minAppVersion: '1.13.2' });
 });

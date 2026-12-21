@@ -2,7 +2,7 @@
 	"id": "syncd",
 	"name": "Syncd",
 	"version": "0.0.0",
-	"minAppVersion": "1.11.4",
+	"minAppVersion": "1.13.2",
 	"description": "Sync this vault with a self-hosted syncd server.",
 	"author": "Danny Goodacre",
 	"isDesktopOnly": false
