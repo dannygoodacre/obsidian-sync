@@ -1,4 +1,4 @@
-# Obsidian Sync — Plugin spec
+# obsidian-syncd — Plugin spec
 
 Status: draft v0.1 (2026-12-21). Scope: the TypeScript Obsidian plugin in `plugin/`. Read [api.md](api.md) first: it is the contract this plugin consumes, and its goal and non-goals apply here.
 

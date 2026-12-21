@@ -19,7 +19,7 @@ import (
 	"testing"
 	"time"
 
-	"obsidian-sync/internal/store"
+	"syncd/internal/store"
 )
 
 // syncBuffer is run's stderr: handlers log from their own goroutines while the test reads.

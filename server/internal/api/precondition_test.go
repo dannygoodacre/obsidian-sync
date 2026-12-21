@@ -6,7 +6,7 @@ import (
 	"strings"
 	"testing"
 
-	"obsidian-sync/internal/store"
+	"syncd/internal/store"
 )
 
 func TestParsePrecondition(t *testing.T) {

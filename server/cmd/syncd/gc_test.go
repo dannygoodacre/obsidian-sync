@@ -8,7 +8,7 @@ import (
 	"testing"
 	"time"
 
-	"obsidian-sync/internal/store"
+	"syncd/internal/store"
 )
 
 const deadline = 10 * time.Second

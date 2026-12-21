@@ -5,7 +5,7 @@ import (
 	"log/slog"
 	"time"
 
-	"obsidian-sync/internal/store"
+	"syncd/internal/store"
 )
 
 // runGC deletes expired blobs (I8) once straight away and then on every tick, until ctx is done.
