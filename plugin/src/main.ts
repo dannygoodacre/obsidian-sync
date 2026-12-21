@@ -1,15 +1,16 @@
 import { Notice, Plugin, PluginSettingTab, requestUrl, type TFile, type SettingDefinitionItem, type Vault } from 'obsidian';
-import { describeConnection, testConnection, type Transport } from './api';
+import { ApiClient, describeConnection, testConnection, type Transport } from './api';
 import { DataFile } from './data';
 import { SettingsStore, deviceNameError, isSettingKey, serverUrlError } from './settings';
 import { NfcVault } from './sync/nfc';
+import { Passes, pull } from './sync/pull';
 import { StateStore } from './sync/state';
 import { isSyncablePath, type FileStat, type Vault as SyncVault } from './sync/vault';
 
 // throw: false so a 4xx/5xx resolves and api.ts can read the error body.
 const obsidianTransport: Transport = async (req) => {
 	const res = await requestUrl({ ...req, throw: false });
-	return { status: res.status, text: res.text };
+	return { status: res.status, body: res.arrayBuffer };
 };
 
 // The engine's Vault over Obsidian's, which keeps Obsidian's file cache and events in step.
@@ -60,11 +61,34 @@ export default class SyncdPlugin extends Plugin {
 	store = new SettingsStore(this.data, this.app.secretStorage);
 	state = new StateStore(this.data, (message) => new Notice(message));
 	syncVault = new NfcVault(new ObsidianVault(this.app.vault));
+	passes = new Passes(
+		() => this.pass(),
+		(e) => new Notice(`Syncd: sync failed: ${e instanceof Error ? e.message : String(e)}`),
+	);
 
 	async onload(): Promise<void> {
 		await this.store.load();
 		await this.state.load();
 		this.addSettingTab(new SyncdSettingTab(this));
+		this.addCommand({ id: 'sync-now', name: 'Sync now', callback: () => void this.sync(true) });
+		// After the layout is ready, so the vault's file index is loaded and the pass sees every file.
+		this.app.workspace.onLayoutReady(() => void this.sync(false));
+	}
+
+	// Sync doesn't start until the settings are complete; only "Sync now" says so.
+	private sync(manual: boolean): Promise<void> {
+		if (!this.store.connection()) {
+			if (manual) new Notice('Set a valid server URL, device name and token first.');
+			return Promise.resolve();
+		}
+		return this.passes.run();
+	}
+
+	private async pass(): Promise<void> {
+		const conn = this.store.connection(); // read per pass, so a settings change applies next time
+		if (!conn) return;
+		const notify = (message: string) => new Notice(message);
+		await pull({ api: new ApiClient(obsidianTransport, conn), vault: this.syncVault, store: this.state, notify });
 	}
 
 	onunload(): void {
