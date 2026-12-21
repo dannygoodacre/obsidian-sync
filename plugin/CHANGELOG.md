@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.2.0](https://github.com/dannygoodacre/obsidian-syncd/compare/0.1.0...0.2.0) (2026-12-21)
+
+
+### Features
+
+* **plugin:** add vault interface, sync state and hashing ([#68](https://github.com/dannygoodacre/obsidian-syncd/issues/68)) ([2adaee5](https://github.com/dannygoodacre/obsidian-syncd/commit/2adaee5b9d28caaa269516b809c8bd9f5a5d428326da30b084db852a18386390))
+* **plugin:** pull server changes into a clean device ([#70](https://github.com/dannygoodacre/obsidian-syncd/issues/70)) ([c40bff4](https://github.com/dannygoodacre/obsidian-syncd/commit/c40bff451877751fa5033db4ef6e923701367fcff09b270372875bdd97c6e43a))
+
 ## 0.1.0 (2026-12-21)
 
 First release of Syncd, the Obsidian plugin for a self-hosted syncd server. Install it with BRAT; it needs Obsidian 1.13.2 or later. It adds settings for your server URL, device name and token (kept in Obsidian's secret storage), and a Test connection button that checks it can reach your server. It doesn't sync files yet: pulling and pushing changes come in later releases.
