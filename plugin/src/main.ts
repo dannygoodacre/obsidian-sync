@@ -1,6 +1,9 @@
-import { Notice, Plugin, PluginSettingTab, requestUrl, type SettingDefinitionItem } from 'obsidian';
+import { Notice, Plugin, PluginSettingTab, requestUrl, type TFile, type SettingDefinitionItem, type Vault } from 'obsidian';
 import { describeConnection, testConnection, type Transport } from './api';
+import { DataFile } from './data';
 import { SettingsStore, deviceNameError, isSettingKey, serverUrlError } from './settings';
+import { StateStore } from './sync/state';
+import { isSyncablePath, type FileStat, type Vault as SyncVault } from './sync/vault';
 
 // throw: false so a 4xx/5xx resolves and api.ts can read the error body.
 const obsidianTransport: Transport = async (req) => {
@@ -8,12 +11,62 @@ const obsidianTransport: Transport = async (req) => {
 	return { status: res.status, text: res.text };
 };
 
+// The engine's Vault over Obsidian's, which keeps Obsidian's file cache and events in step.
+export class ObsidianVault implements SyncVault {
+	constructor(private readonly vault: Vault) {}
+
+	// getFiles() is Obsidian's index, which already leaves out dot-folders; filtered anyway so the
+	// engine only sees paths the server accepts.
+	list(): Promise<string[]> {
+		return Promise.resolve(this.vault.getFiles().map((f) => f.path).filter(isSyncablePath));
+	}
+
+	stat(path: string): Promise<FileStat | null> {
+		const f = this.vault.getFileByPath(path);
+		return Promise.resolve(f ? { mtime: f.stat.mtime, size: f.stat.size } : null);
+	}
+
+	read(path: string): Promise<ArrayBuffer> {
+		return this.vault.readBinary(this.file(path));
+	}
+
+	async write(path: string, data: ArrayBuffer): Promise<void> {
+		const f = this.vault.getFileByPath(path);
+		if (f) return this.vault.modifyBinary(f, data);
+		const parts = path.split('/');
+		for (let i = 1; i < parts.length; i++) {
+			const dir = parts.slice(0, i).join('/');
+			if (!this.vault.getAbstractFileByPath(dir)) await this.vault.createFolder(dir);
+		}
+		await this.vault.createBinary(path, data);
+	}
+
+	// Always Obsidian's .trash in the vault, as Vault.trash(file, false) does, so a trashed file
+	// can be recovered. FileManager.trashFile follows the user's setting, which may delete for good.
+	trash(path: string): Promise<void> {
+		return this.vault.adapter.trashLocal(this.file(path).path);
+	}
+
+	private file(path: string): TFile {
+		const f = this.vault.getFileByPath(path);
+		if (!f) throw new Error(`No file at ${path}`);
+		return f;
+	}
+}
+
 export default class SyncdPlugin extends Plugin {
-	store = new SettingsStore(this, this.app.secretStorage);
+	data = new DataFile(this);
+	store = new SettingsStore(this.data, this.app.secretStorage);
+	state = new StateStore(this.data, (message) => new Notice(message));
 
 	async onload(): Promise<void> {
 		await this.store.load();
+		await this.state.load();
 		this.addSettingTab(new SyncdSettingTab(this));
+	}
+
+	onunload(): void {
+		void this.state.flush();
 	}
 }
 

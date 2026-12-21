@@ -42,14 +42,14 @@ export type ApiError =
 
 export type Result<T> = { ok: true; value: T } | { ok: false; error: ApiError };
 
-const HASH = /^[0-9a-f]{64}$/;
-const EPOCH = /^[0-9a-f]{32}$/;
+export const HASH = /^[0-9a-f]{64}$/;
+export const EPOCH = /^[0-9a-f]{32}$/;
 
-function isRecord(v: unknown): v is Record<string, unknown> {
+export function isRecord(v: unknown): v is Record<string, unknown> {
 	return typeof v === 'object' && v !== null && !Array.isArray(v);
 }
 
-function isSeq(v: unknown): v is number {
+export function isSeq(v: unknown): v is number {
 	return typeof v === 'number' && Number.isSafeInteger(v) && v >= 0;
 }
 

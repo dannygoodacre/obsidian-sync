@@ -44,7 +44,7 @@ Sync doesn't start until all three are set. A **Test connection** button calls `
 
 ## 3. Local state
 
-One object in `data.json`, saved with `saveData` at most every 5 s and at the end of each sync pass:
+One object under `sync` in `data.json`, beside the settings, saved with `saveData` at most every 5 s and at the end of each sync pass. Saving either part keeps the other. A `sync` part with the wrong shape is replaced by an empty state with one notice, so the next pass treats it as a first link (§7):
 
 - `epoch`: the server epoch the cursor belongs to.
 - `cursor`: the last `next` fully applied (PI2).

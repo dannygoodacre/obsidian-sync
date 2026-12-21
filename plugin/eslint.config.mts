@@ -30,7 +30,8 @@ export default defineConfig(
 	},
 	{
 		// Tests run in Node, where requestUrl doesn't exist: they reach syncd with Node's fetch.
+		// Nor does window, so tests stand globalThis in for it.
 		files: ['test/**/*.ts'],
-		rules: { 'no-restricted-globals': 'off' },
+		rules: { 'no-restricted-globals': 'off', 'obsidianmd/no-global-this': 'off' },
 	},
 );
