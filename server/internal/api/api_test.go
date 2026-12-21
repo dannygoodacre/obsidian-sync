@@ -16,6 +16,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 	"time"
@@ -121,8 +122,13 @@ func feed(t *testing.T, srv *httptest.Server) string {
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("GET /v1/changes: %d %s, want 200", resp.StatusCode, body)
 	}
-	return body
+	return withoutEpoch(body)
 }
+
+var epochField = regexp.MustCompile(`,"epoch":"[0-9a-f]{32}"`)
+
+// withoutEpoch drops the random epoch so a body can be compared with a fixed string.
+func withoutEpoch(body string) string { return epochField.ReplaceAllString(body, "") }
 
 // wantError checks the status and error code, that there is a message, and that the feed is still
 // what it was before the request. It returns the decoded body.
@@ -208,7 +214,7 @@ func TestChanges_HTTP(t *testing.T) {
 	if ct := resp.Header.Get("Content-Type"); ct != "application/json" {
 		t.Errorf("Content-Type = %q, want application/json", ct)
 	}
-	if want := `{"changes":[],"next":0,"more":false}` + "\n"; body != want {
+	if want := `{"changes":[],"next":0,"more":false}` + "\n"; withoutEpoch(body) != want {
 		t.Errorf("empty DB: body %q, want %q", body, want)
 	}
 
@@ -294,7 +300,7 @@ func TestChanges_HTTP_Paging(t *testing.T) { // AT9
 	// A since at or past the latest seq returns nothing, and next stays at since.
 	for _, s := range []int64{6, 99} {
 		resp, body := call(t, srv, "GET", fmt.Sprintf("/v1/changes?since=%d&limit=2", s), "")
-		if want := fmt.Sprintf(`{"changes":[],"next":%d,"more":false}`, s) + "\n"; resp.StatusCode != http.StatusOK || body != want {
+		if want := fmt.Sprintf(`{"changes":[],"next":%d,"more":false}`, s) + "\n"; resp.StatusCode != http.StatusOK || withoutEpoch(body) != want {
 			t.Errorf("since %d: %d %s, want 200 %s", s, resp.StatusCode, body, want)
 		}
 	}
@@ -871,5 +877,75 @@ func TestDelete_HTTP_StoreError(t *testing.T) {
 	}
 	if !strings.Contains(logs.String(), "database is closed") {
 		t.Errorf("log %q does not contain the cause", logs)
+	}
+}
+
+// An empty response has the epoch too (AT19).
+func TestChanges_HTTP_EpochOnEmpty(t *testing.T) { // AT19
+	srv := newTestServer(t)
+
+	_, body := call(t, srv, "GET", "/v1/changes", "")
+
+	var got struct {
+		Epoch string `json:"epoch"`
+	}
+	if err := json.Unmarshal([]byte(body), &got); err != nil {
+		t.Fatal(err)
+	}
+	if !regexp.MustCompile(`^[0-9a-f]{32}$`).MatchString(got.Epoch) {
+		t.Errorf("epoch = %q in %s, want 32 lowercase hex characters", got.Epoch, body)
+	}
+}
+
+func epochFrom(t *testing.T, srv *httptest.Server) string {
+	t.Helper()
+	_, body := call(t, srv, "GET", "/v1/changes", "")
+	m := regexp.MustCompile(`"epoch":"([0-9a-f]{32})"`).FindStringSubmatch(body)
+	if m == nil {
+		t.Fatalf("no epoch in %s", body)
+	}
+	return m[1]
+}
+
+// The README's restore line, run on the closed DB file, shows up as a new epoch; writes don't change it (I10, AT19).
+func TestChanges_HTTP_EpochRestore(t *testing.T) { // I10, AT19
+	readme, err := os.ReadFile("../../../README.md")
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := regexp.MustCompile(`sqlite3 /var/lib/syncd/vault\.db "(UPDATE meta SET epoch[^"]*)"`).FindSubmatch(readme)
+	if m == nil {
+		t.Fatal("README has no epoch UPDATE line")
+	}
+
+	dbPath := filepath.Join(t.TempDir(), "test.db")
+	srv, st := newTestServerAt(t, dbPath)
+
+	before := epochFrom(t, srv)
+	put(t, srv, http.StatusCreated, "a.md", "one", "If-None-Match", "*")
+	del(t, srv, "a.md", hashOf("one"))
+	if got := epochFrom(t, srv); got != before {
+		t.Fatalf("epoch changed by writes: %s -> %s", before, got)
+	}
+
+	// Stop syncd, as the README does, then edit the file.
+	srv.Close()
+	if err := st.Close(); err != nil {
+		t.Fatal(err)
+	}
+	db, err := sql.Open("sqlite", "file:"+dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(string(m[1])); err != nil {
+		t.Fatalf("README UPDATE: %v", err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	srv2, _ := newTestServerAt(t, dbPath)
+	if got := epochFrom(t, srv2); got == before {
+		t.Errorf("epoch still %s after the README UPDATE", got)
 	}
 }

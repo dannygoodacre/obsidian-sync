@@ -1,6 +1,6 @@
 # Obsidian Sync — API contract
 
-Status: draft v0.2 (2026-12-18). This is the contract between the server ([server.md](server.md)) and the Obsidian plugin ([plugin.md](plugin.md)). A change here can break both sides, so treat every change as a possible breaking change and update both implementations together.
+Status: draft v0.3 (2026-12-21). This is the contract between the server ([server.md](server.md)) and the Obsidian plugin ([plugin.md](plugin.md)). A change here can break both sides, so treat every change as a possible breaking change and update both implementations together.
 
 ## 1. Goal
 
@@ -58,11 +58,16 @@ Returns rows with `seq > since`, in ascending seq order. `limit` defaults to 500
     {"path": "todo.md",  "hash": null,     "seq": 45}
   ],
   "next": 45,
-  "more": false
+  "more": false,
+  "epoch": "3f1c9a47be0d4e2a8c5b6d7e90a1f2b3"
 }
 ```
 
 `next` is the seq of the last change returned, or `since` if there were none. The client saves `next` only after applying every change.
+
+`epoch` is in every response, including an empty one. It is 32 lowercase hex characters that identify this copy of the vault's history. It stays the same across writes, deletes and restarts, and changes only when the server is restored from a backup (server I10), because a restore moves `seq` backwards and a saved cursor then points past rows that don't exist yet.
+
+**Client rule:** the client saves the epoch with its cursor. If a response has a different epoch from the saved one, or `next < since`, it discards the cursor and re-syncs from `since=0`. It compares each local file with the server by hash, treats any difference as a conflict (conflict copies), and never overwrites a local file. `next < since` is the backstop if the restore step that changes the epoch was forgotten.
 
 ### GET /v1/blobs/{hash}
 
@@ -132,4 +137,5 @@ Turning a file into a folder of the same name, or the reverse (`f.md` to `f.md/g
 
 - **Tombstones on first sync (`since=0`): included** (2026-12-16). It keeps one code path. When a newly linked device has a local file whose path is tombstoned on the server, the plugin can see the file was deleted elsewhere and ask the user, instead of silently bringing it back.
 - **HTTPS** (2026-12-16): `tailscale serve` gives HTTPS with a real certificate at `https://<host>.<tailnet>.ts.net`, so iOS's HTTPS requirement for non-local hosts is met.
+- **Vault epoch** (2026-12-21): `GET /v1/changes` returns an `epoch` so clients can detect a restored server, whose `seq` has moved backwards. Only `/v1/changes` carries it: PUT and DELETE use `If-Match` on content hashes, which stays correct after a restore. A restore sets a new epoch with one SQL line in the README, with no subcommand and no detection at startup. The client rule is in §4.
 - **M2 API details** (2026-12-18): malformed headers, validation order, device ID format, router errors and case-only renames are written into §3 and §4.

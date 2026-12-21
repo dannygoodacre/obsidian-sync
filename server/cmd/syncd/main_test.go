@@ -157,7 +157,7 @@ func assertClosed(t *testing.T, db string) []string {
 		t.Fatalf("reopen: %v", err)
 	}
 	defer st.Close()
-	changes, _, _, err := st.Changes(context.Background(), 0, 100)
+	changes, _, _, _, err := st.Changes(context.Background(), 0, 100)
 	if err != nil {
 		t.Fatal(err)
 	}

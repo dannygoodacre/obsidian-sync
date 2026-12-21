@@ -346,17 +346,22 @@ func (s *Store) Delete(ctx context.Context, path, device, baseHash string) (int6
 	return seq, nil
 }
 
-// Changes returns up to limit rows with seq > since, ascending.
+// Changes returns up to limit rows with seq > since, ascending, and the vault epoch.
 // next is the last returned seq (or since if none); more is true if rows remain.
-func (s *Store) Changes(ctx context.Context, since int64, limit int) (changes []Change, next int64, more bool, err error) {
+// The epoch and rows can be read separately: the epoch only changes while syncd is stopped (I10).
+func (s *Store) Changes(ctx context.Context, since int64, limit int) (changes []Change, next int64, more bool, epoch string, err error) {
 	if limit <= 0 {
-		return nil, 0, false, fmt.Errorf("changes: limit must be positive, got %d", limit)
+		return nil, 0, false, "", fmt.Errorf("changes: limit must be positive, got %d", limit)
+	}
+
+	if err = s.db.QueryRowContext(ctx, "SELECT epoch FROM meta WHERE id = 1").Scan(&epoch); err != nil {
+		return nil, since, false, "", fmt.Errorf("changes since %d: epoch: %w", since, err)
 	}
 
 	// Fetch one extra row to learn whether more remain, without a second query.
 	rows, err := s.db.QueryContext(ctx, "SELECT path, hash, seq FROM files WHERE seq > ? ORDER BY seq LIMIT ?", since, limit+1)
 	if err != nil {
-		return nil, since, false, fmt.Errorf("changes since %d: %w", since, err)
+		return nil, since, false, "", fmt.Errorf("changes since %d: %w", since, err)
 	}
 	defer func() { _ = rows.Close() }()
 
@@ -365,12 +370,12 @@ func (s *Store) Changes(ctx context.Context, since int64, limit int) (changes []
 	for rows.Next() {
 		var c Change
 		if err := rows.Scan(&c.Path, &c.Hash, &c.Seq); err != nil {
-			return nil, since, false, fmt.Errorf("changes since %d: %w", since, err)
+			return nil, since, false, "", fmt.Errorf("changes since %d: %w", since, err)
 		}
 		changes = append(changes, c)
 	}
 	if err := rows.Err(); err != nil {
-		return nil, since, false, fmt.Errorf("changes since %d: %w", since, err)
+		return nil, since, false, "", fmt.Errorf("changes since %d: %w", since, err)
 	}
 
 	more = len(changes) > limit
@@ -383,7 +388,7 @@ func (s *Store) Changes(ctx context.Context, since int64, limit int) (changes []
 		next = changes[len(changes)-1].Seq
 	}
 
-	return changes, next, more, nil
+	return changes, next, more, epoch, nil
 }
 
 // Ping checks the database answers.

@@ -204,6 +204,7 @@ type changesBody struct {
 	Changes []changeJSON `json:"changes"`
 	Next    int64        `json:"next"`
 	More    bool         `json:"more"`
+	Epoch   string       `json:"epoch"`
 }
 
 type putBody struct {

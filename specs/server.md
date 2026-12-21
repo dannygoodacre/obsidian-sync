@@ -1,6 +1,6 @@
 # Obsidian Sync — Server spec
 
-Status: draft v0.2 (2026-12-18). Scope: the Go server in `server/`. Read [api.md](api.md) first: it is the contract this server implements, and its goal and non-goals apply here.
+Status: draft v0.3 (2026-12-21). Scope: the Go server in `server/`. Read [api.md](api.md) first: it is the contract this server implements, and its goal and non-goals apply here.
 
 ## 1. Decisions
 
@@ -24,8 +24,11 @@ PRAGMA busy_timeout = 5000;
 
 CREATE TABLE meta (
   id  INTEGER PRIMARY KEY CHECK (id = 1),
-  seq INTEGER NOT NULL
+  seq INTEGER NOT NULL,
+  epoch TEXT NOT NULL               -- 32 lowercase hex chars; identifies this copy of the history (I10)
 );
+-- Migration 0002 adds epoch with a constant default, then sets it to lower(hex(randomblob(16))),
+-- because ALTER TABLE ADD COLUMN can't take a non-constant default.
 INSERT INTO meta (id, seq) VALUES (1, 0);
 
 CREATE TABLE blobs (
@@ -63,6 +66,7 @@ Before changing any sync logic, ask: *what does a device that was offline see on
 - **I7.** No two live (not tombstoned) paths are equal case-insensitively. iOS filesystems are case-insensitive, so `Note.md` and `note.md` cannot coexist there. Known limit (MVP): the check uses SQLite `COLLATE NOCASE`, which folds ASCII only, so `Été.md` and `été.md` are not detected. Fix this if non-ASCII names collide in practice.
 - **I8.** A blob is deleted only if no `files` row references it and `touched` is older than the retention period.
 - **I9.** No live path is a folder prefix of another live path, compared case-insensitively: no filesystem can hold a file and a folder with the same name. For example, `f.md` and `F.md/g.md` can't both be live, but `f.md` and `f.mdx` can. Tombstones never block. Known limit (MVP): same as I7, ASCII-only case folding.
+- **I10.** Writes, deletes, GC and restarts never change `meta.epoch`. Only the restore step does (the README's `UPDATE meta SET epoch = …`, run while syncd is stopped). So `Changes` can read the epoch and the rows separately.
 
 ## 4. Write path
 
@@ -178,6 +182,7 @@ Given / When / Then. Each becomes at least one Go test, which cites the test's I
 - **AT16. Request log:** when a client makes a request, one log line records the method, path, status, duration and device ID, and the token never appears in the log. That includes a `401` with a wrong token.
 - **AT17. GC schedule:** GC runs once at start, then on every tick. A failing run is logged and doesn't stop later runs. After the context is cancelled, the loop returns and no further run starts.
 - **AT18. Graceful shutdown:** given an in-flight request when shutdown starts, it completes with its normal response, new connections are refused, and the store is closed after it. Given a request still running when the timeout expires, shutdown still completes and closes the store.
+- **AT19. Epoch:** given a DB that was restored and had its epoch changed with the README line, `GET /v1/changes` returns the new epoch. Given any number of writes, deletes, GC runs and restarts without a restore, the epoch doesn't change.
 
 ## 10. Decisions log
 

@@ -56,7 +56,7 @@ func (s *Server) handleChanges(w http.ResponseWriter, r *http.Request) {
 		limit = n
 	}
 
-	changes, next, more, err := s.store.Changes(r.Context(), since, limit)
+	changes, next, more, epoch, err := s.store.Changes(r.Context(), since, limit)
 	if err != nil {
 		slog.Error("changes", "since", since, "limit", limit, "err", err)
 		writeError(w, http.StatusInternalServerError, "internal", "internal error")
@@ -68,7 +68,7 @@ func (s *Server) handleChanges(w http.ResponseWriter, r *http.Request) {
 		changesJSON = append(changesJSON, changeJSON{Path: c.Path, Hash: c.Hash, Seq: c.Seq})
 	}
 
-	writeJSON(w, http.StatusOK, changesBody{Changes: changesJSON, Next: next, More: more})
+	writeJSON(w, http.StatusOK, changesBody{Changes: changesJSON, Next: next, More: more, Epoch: epoch})
 }
 
 // GET /v1/blobs/{hash}
