@@ -357,3 +357,41 @@ test('PAT13, PI6: a confirmed delete skips a file that came back, and any file n
 	await dev.pass();
 	expect(Object.keys(await serverFiles()).sort()).toEqual(['n20.md', 'n21.md', 'n22.md']);
 });
+
+// PI6: an answer is for one mass delete. Kept any longer, it would settle the next one unasked,
+// since no pass need run between the files coming back and being deleted again.
+test('PAT13, PI6: deleting the same files again after restoring them asks again', async () => {
+	const files = { 'a.md': 'a', 'b.md': 'b' };
+	const dev = await deviceWith(files);
+	const deleteAll = async () => {
+		for (const p of Object.keys(files)) await dev.local.moveToTrash(p);
+		await dev.pass();
+	};
+	await deleteAll();
+	await dev.asked[0]?.answer('restore');
+	await dev.pass();
+	expect(localFiles(dev)).toEqual(files);
+
+	await deleteAll();
+	expect(dev.asked).toHaveLength(2);
+	expect(localFiles(dev)).toEqual({});
+	expect(await serverFiles()).toEqual(files);
+});
+
+// The same for a confirmed delete that brought the file back, because it had changed on the server.
+test('PAT13, PI6: a used confirmation never deletes a later version unasked', async () => {
+	const dev = await deviceWith({ 'a.md': 'v1' });
+	const other = deviceOn(syncd);
+	await other.pass();
+	await dev.local.moveToTrash('a.md');
+	await dev.pass();
+	await dev.asked[0]?.answer('delete');
+	await other.local.write('a.md', bytes('v2'));
+	await dev.pass(hook((req) => req.method === 'DELETE', () => other.pass()));
+	expect(localFiles(dev)).toEqual({ 'a.md': 'v2' });
+
+	await dev.local.moveToTrash('a.md');
+	await dev.pass();
+	expect(dev.asked).toHaveLength(2);
+	expect(await serverFiles()).toEqual({ 'a.md': 'v2' });
+});
