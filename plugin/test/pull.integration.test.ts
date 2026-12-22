@@ -238,37 +238,24 @@ test.each([
 const nfc = 'caf\u00e9.md';
 const nfd = 'cafe\u0301.md';
 
-// PI1 and PI2 until P3/P4: a remote change to a path the engine can't apply yet stops the pull
-// before it, so the local file isn't overwritten and the cursor never moves past the change
-// (which /v1/changes would never list again). Changes before it are applied and saved.
-test.each([
-	['changed', 'n.md'],
-	['new', 'n.md'],
-	['unicode_collision', nfc],
-] as const)('a remote change to a %s local file stops the pull before it', async (how, path) => {
+// PI1 and PI2: a remote change to a path two local files share stops the pull before it, so neither
+// file is overwritten and the cursor never moves past the change (which /v1/changes would never
+// list again). Changes before it are applied and saved.
+test('a remote change to a unicode_collision path stops the pull before it', async () => {
 	const dev = device();
-	if (how === 'changed') {
-		await put(path, 'base');
-		await dev.pass();
-		await dev.local.write(path, bytes('local edit'));
-	} else if (how === 'new') {
-		await dev.local.write(path, bytes('local edit'));
-	} else {
-		await dev.local.write(nfc, bytes('local edit'));
-		await dev.local.write(nfd, bytes('other edit'));
-	}
+	await dev.local.write(nfc, bytes('local edit'));
+	await dev.local.write(nfd, bytes('other edit'));
 	const x = await put('x.md', 'x');
-	const row = await put(path, 'remote');
+	await put(nfc, 'remote');
 	await put('y.md', 'y');
 
 	for (let i = 0; i < 2; i++) {
 		await dev.pass();
-		expect(text(dev.local.files.get(path)?.data)).toBe('local edit');
+		expect(text(dev.local.files.get(nfc)?.data)).toBe('local edit');
+		expect(text(dev.local.files.get(nfd)?.data)).toBe('other edit');
 		expect(dev.saved()?.cursor).toBe(x.seq);
-		expect(dev.saved()?.cursor).toBeLessThan(row.seq);
 		expect(text(dev.local.files.get('x.md')?.data)).toBe('x');
 		expect(dev.local.files.has('y.md')).toBe(false);
 	}
-	if (how === 'unicode_collision') expect(text(dev.local.files.get(nfd)?.data)).toBe('other edit');
 	expect(dev.notices.filter((n) => n.includes('waiting'))).toHaveLength(2); // one per pass
 });

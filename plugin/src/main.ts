@@ -107,6 +107,7 @@ export default class SyncdPlugin extends Plugin {
 			vault: this.syncVault,
 			store: this.state,
 			notify,
+			device: conn.deviceName,
 			massDelete: this.massDelete,
 		});
 	}

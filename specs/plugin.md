@@ -49,6 +49,7 @@ One object under `sync` in `data.json`, beside the settings, saved with `saveDat
 
 - `epoch`: the server epoch the cursor belongs to.
 - `cursor`: the `seq` up to which every server change is applied here (PI2).
+- `linked`: `true` once this device has fully caught up with the server at least once, meaning a pull has applied every page of changes (2026-12-22). Until then the device is in its first link, and a local file that the server lists as deleted may be an old copy rather than a new note, so it waits for the user (§7). A saved `epoch` doesn't prove the first link finished, because it's saved with the first page. State from 0.3.1 or earlier has no `linked`, so it counts as unfinished until the next complete pull.
 - `files`: for each synced path, the **base**: the hash both sides last agreed on, plus the local `mtime` and `size` when that hash was last seen. The `mtime` and `size` are only a cache for skipping re-hashes: a file whose `mtime` or `size` differs is re-hashed, and if the hash still matches they are refreshed. That isn't a base change. A base can also be marked as held: its file is missing locally and the delete waits for the user (PI6).
 - `skipped`: paths left out of sync and why (`too_large`, `case_collision`, `path_conflict`, `unicode_collision`).
 
@@ -75,8 +76,11 @@ Mobile plugins run only while Obsidian is open; there is no background sync.
 | new hash | changed or new, and its current hash is the new hash | Set the base: both sides already match, as after a `PUT` whose response was lost |
 | new hash | changed or new, with any other hash | Conflict (§6) |
 | tombstone | unchanged | Move the file to Obsidian's trash, drop the base |
-| tombstone | changed | Keep the edit: push it as a create (`If-None-Match: *`) |
+| tombstone | changed | Keep the edit: drop the base, so the push sends it as a create (`If-None-Match: *`) |
+| tombstone | new | The same: keep the file and push it as a create (2026-12-22). During a first link (no `linked`, §3) it waits for the deleted-elsewhere question instead (§7) |
 | tombstone | missing | Drop the base |
+
+"Local" is the file as it is when the change is applied, not when the pass began, so an edit made during the pull counts. If the file changes while its own change is being applied, nothing is overwritten or trashed: the pull stops before that change with a notice, and the next pass handles it (PI1). A pull also stops, with a notice, before a change to a `unicode_collision` path, and before a tombstone that waits for the deleted-elsewhere question.
 
 If a blob is `404`, the file changed again after the listing; end the pass without saving the cursor, and the next pass picks up the newer change. Save `cursor` at the last change applied, never past one that isn't, in the same save as the bases it covers (PI2). Usually that is the end of a page; a pass that stops partway through a page saves it at the last change it applied.
 
@@ -88,7 +92,7 @@ If a blob is `404`, the file changed again after the listing; end the pass witho
 | new | `PUT` with `If-None-Match: *` | `201`: set the base |
 | deleted | `DELETE` with `If-Match: "<base>"` | `200` or `404`: drop the base |
 
-- `412` on a PUT: if `current_hash` equals the hash sent, the write already happened (api.md client rule), so set the base. Otherwise it's a conflict (§6).
+- `412` on a PUT: if `current_hash` equals the hash sent, the write already happened (api.md client rule), so set the base. If `current_hash` is `null`, the file was deleted on the server and an edit beats a delete: drop the base and send it again as a create. Otherwise it's a conflict (§6), and the copy is uploaded in the same pass.
 - `412` on a DELETE: someone changed the file, and an edit beats a delete, so download the server's version and set the base, unless a local file has appeared at the path (PI1). If `current_hash` is `null`, the file is already deleted: drop the base.
 - `409 case_collision` or `path_conflict`, or `413 too_large`: add to `skipped`, show one notice naming the file, and carry on. A skipped path is retried when it next changes locally. A `unicode_collision` is found when listing local files, not by the server, and is dropped from `skipped` once only one local file has that NFC form.
 - A `401`, a network error, a `5xx` or an unreadable response ends the push with one notice, and the remaining paths stay queued for the next pass. Any other `4xx` is about one file: show a notice naming it and carry on.
@@ -108,11 +112,23 @@ A confirmed write whose `seq` is exactly `cursor + 1` moves the cursor to it: th
 
 ## 6. Conflicts
 
-The server's version keeps the path. The local version is saved as `<name> (conflict <device> <YYYY-MM-DD HHmm>)<.ext>` in the same folder, using local time. If that name is taken, ` 2`, ` 3` and so on are added before the extension. The copy is pushed as a new file, then the server's version is downloaded to the original path. No local content is lost (PI1).
+The server's version keeps the path. The local version is saved as `<name> (conflict <device> <YYYY-MM-DD HHmm>)<.ext>` in the same folder, using local time. If that name is taken, ` 2`, ` 3` and so on are added before the extension. A name is taken if a local file or a known base has it, compared in NFC and without case, because iOS and the server treat names that differ only in case as the same file. The extension starts at the last dot of the file name; a name without one gets the suffix at its end. A copy never replaces an existing file.
+
+A device name can hold characters that some filesystems refuse or that break Obsidian's links. Each of `/ \ : * ? " < > | # ^ [ ]` becomes `-` in the copy's name only (2026-12-22).
+
+The order keeps every version (PI1):
+
+1. Download and verify the server's version, so a failed download leaves no copy behind for a retry to repeat.
+2. Check that the local file hasn't changed since it was compared, then save its content as the copy.
+3. Check the original again, then overwrite it with the server's version and set its base. If it was edited in between, it's left alone: the copy stays, and the next pass handles the newer edit.
+
+The copy has no base, so the push half of the same pass uploads it as a new file.
+
+Making a copy shows one notice, on that device only (2026-12-22): `Syncd: <path> also changed on another device. Your version is saved as <copy name>`.
 
 ## 7. First link and epoch change
 
-On first link (no saved epoch) or an epoch change, discard `cursor` and the bases and pull from `since=0`. Then compare per path:
+On first link (no saved epoch) or an epoch change, discard `cursor`, `linked` and the bases and pull from `since=0`. Then compare per path:
 
 | Server | Device | Action |
 |---|---|---|
@@ -198,3 +214,4 @@ Given / When / Then, against a real `syncd`. Each becomes at least one test, whi
 - **PAT11. Epoch change:** given a server restored with a new epoch, the next pass reconciles instead of trusting the cursor, and no local edit is lost.
 - **PAT12. Deleted elsewhere:** given a local file whose path is tombstoned, first link lists it in the modal and changes nothing until the user answers.
 - **PAT13. Mass delete:** given more than 20 synced files, or all of them, missing locally, a pass deletes nothing on the server, still syncs everything else, and asks. Confirming deletes only the listed files that are still missing; restoring brings them back; closing the dialog keeps the deletes held.
+- **PAT14. New file over a tombstone:** given a device that has finished its first link, a new local file at a path another device deleted is kept and pushed as a create.

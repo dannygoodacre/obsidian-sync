@@ -203,34 +203,26 @@ test('an edit during its own upload is sent by the next pass', async () => {
 	expect(await serverFiles()).toEqual({ 'n.md': 'again' });
 });
 
-test('a refused or conflicting file changes no state, and the others still sync', async () => {
-	const dev = await deviceWith({ 'Note.md': 'n', 'c.md': 'v1' });
-	const other = deviceOn(syncd);
-	await other.pass();
-	await other.local.write('c.md', bytes('theirs'));
+test('a refused file changes no state, and the others still sync', async () => {
+	const dev = await deviceWith({ 'Note.md': 'n' });
 	await dev.local.write('note.md', bytes('case')); // 409: clashes with Note.md
 	await dev.local.write('big.bin', bytes('big'));
-	await dev.local.write('c.md', bytes('mine'));
 	await dev.local.write('z.md', bytes('z'));
-	const base = dev.saved()?.files.get('c.md');
-	const race = hook((r) => r.method === 'PUT', () => other.pass()); // lands after our pull
-	await dev.pass((req) => (req.url.endsWith('/big.bin') ? Promise.resolve(reply(413, { error: 'too_large', message: 'x' })) : race(req)));
-	expect(await serverFiles()).toEqual({ 'Note.md': 'n', 'c.md': 'theirs', 'z.md': 'z' });
-	expect(dev.saved()?.files.get('c.md')).toEqual(base);
-	expect([...(dev.saved()?.files.keys() ?? [])].sort()).toEqual(['Note.md', 'c.md', 'z.md']);
-	expect(localFiles(dev)['c.md']).toBe('mine');
-	for (const name of ['note.md', 'big.bin', 'c.md']) expect(dev.notices.filter((n) => n.includes(`${name} wasn't`)), name).toHaveLength(1);
-	expect(dev.notices).toHaveLength(3);
+	await dev.pass((req) => (req.url.endsWith('/big.bin') ? Promise.resolve(reply(413, { error: 'too_large', message: 'x' })) : real(req)));
+	expect(await serverFiles()).toEqual({ 'Note.md': 'n', 'z.md': 'z' });
+	expect([...(dev.saved()?.files.keys() ?? [])].sort()).toEqual(['Note.md', 'z.md']);
+	for (const name of ['note.md', 'big.bin']) expect(dev.notices.filter((n) => n.includes(`${name} wasn't`)), name).toHaveLength(1);
+	expect(dev.notices).toHaveLength(2);
 });
 
 // The pull stopped before a change it can't apply, so what this device knows of the server is old.
 test('nothing is pushed after a pull that stopped early', async () => {
-	const dev = await deviceWith({ 'c.md': 'v1', 'gone.md': 'x', 'same.md': 's' });
+	const dev = await deviceWith({ 'gone.md': 'x', 'same.md': 's' });
 	const other = deviceOn(syncd);
 	await other.pass();
-	await other.local.write('c.md', bytes('theirs'));
+	await other.local.write('caf\u00e9.md', bytes('theirs'));
 	await other.pass();
-	await dev.local.write('c.md', bytes('mine'));
+	for (const name of ['caf\u00e9.md', 'cafe\u0301.md']) await dev.local.write(name, bytes(name)); // a Unicode collision
 	await dev.local.write('new.md', bytes('new'));
 	await dev.local.moveToTrash('gone.md');
 	const before = await serverFiles();

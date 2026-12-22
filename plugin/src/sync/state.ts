@@ -22,6 +22,10 @@ const SKIP_REASONS: readonly string[] = ['too_large', 'case_collision', 'path_co
 export interface SyncState {
 	epoch: string | null; // null until first link
 	cursor: number;
+	// Set once a pull has applied the whole listing. The epoch can't say so: it's saved partway
+	// through a first link. States saved before this field existed lack it, which reads as
+	// not finished: the safe way round (PAT12).
+	linked?: true;
 	files: Map<string, Base>;
 	skipped: Map<string, SkipReason>;
 }
@@ -58,17 +62,17 @@ function parseMap<T>(v: unknown, isValue: (x: unknown) => x is T): Map<string, T
 // null if any part is the wrong shape: a half-trusted state could hold a wrong base.
 export function parseState(raw: unknown): SyncState | null {
 	if (!isRecord(raw)) return null;
-	const { epoch, cursor } = raw;
+	const { epoch, cursor, linked } = raw;
 	const files = parseMap(raw.files, isBase);
 	const skipped = parseMap(raw.skipped, isSkipReason);
-	if (!(epoch === null || (typeof epoch === 'string' && EPOCH.test(epoch))) || !isSeq(cursor) || !files || !skipped) {
+	if (!(epoch === null || (typeof epoch === 'string' && EPOCH.test(epoch))) || !isSeq(cursor) || !(linked === undefined || linked === true) || !files || !skipped) {
 		return null;
 	}
-	return { epoch, cursor, files, skipped };
+	return { epoch, cursor, linked, files, skipped };
 }
 
 function serialise(s: SyncState): unknown {
-	return { epoch: s.epoch, cursor: s.cursor, files: Object.fromEntries(s.files), skipped: Object.fromEntries(s.skipped) };
+	return { epoch: s.epoch, cursor: s.cursor, linked: s.linked, files: Object.fromEntries(s.files), skipped: Object.fromEntries(s.skipped) };
 }
 
 const SAVE_DELAY_MS = 5000;
