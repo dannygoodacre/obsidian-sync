@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.5.0](https://github.com/dannygoodacre/obsidian-syncd/compare/0.4.0...0.5.0) (2026-12-22)
+
+
+### Features
+
+* **plugin:** sync renames, including case-only and file-to-folder changes ([#79](https://github.com/dannygoodacre/obsidian-syncd/issues/79)) ([37d7af8](https://github.com/dannygoodacre/obsidian-syncd/commit/37d7af832bb4b520858628f9e80c062eecb069270968c14ad46c361c2e4d06d3))
+
 ## [0.4.0](https://github.com/dannygoodacre/obsidian-syncd/compare/0.3.1...0.4.0) (2026-12-22)
 
 
