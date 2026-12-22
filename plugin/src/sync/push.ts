@@ -24,25 +24,34 @@ type Step = (deps: SyncDeps, path: string) => Promise<ApiError | null>;
 
 // The server numbers writes without gaps, so a write numbered right after the cursor has no unseen
 // change before it and the cursor can pass it (PI2). Otherwise this device's own delete would come
-// back in the next pull and block a file created again at that path.
+// back in the next pull and clash with a file created again at that path.
 function passOwnWrite(state: SyncState, res: WriteResult): void {
 	if (res.written && res.seq === state.cursor + 1) state.cursor = res.seq;
 }
 
-const upload: Step = async ({ api, vault, store, notify }, path) => {
+const upload: Step = async (deps, path) => {
+	const { api, vault, store } = deps;
 	// Before the read: an edit from here on gives another stat, so the next pass sees it as changed.
 	const stat = await vault.stat(path);
 	if (!stat) return null; // deleted since classify
 	const data = await vault.read(path);
 	const hash = await sha256Hex(data);
-	const res = await api.put(path, data, hash, store.state.files.get(path)?.hash ?? null);
+	const base = store.state.files.get(path);
+	const res = await api.put(path, data, hash, base?.hash ?? null);
 	if (!res.ok) return res.error;
 	// A 412 whose current hash is the one sent means an earlier attempt landed (api.md client rule).
 	if (!res.value.written && res.value.current !== hash) {
-		// shortcut: a conflict only gets a notice and both versions stay where they are, upgrade when
-		// conflict copies are added.
-		notify(`Syncd: ${path} wasn't uploaded: it also changed on the server.`);
-		return null;
+		const { current } = res.value;
+		if (current === null) {
+			// Deleted on the server: an edit beats a delete (PAT6), so send it again as a create.
+			if (!base) return { kind: 'malformed', status: 412, detail: 'a create was refused, but there is no live file' };
+			store.state.files.delete(path);
+			store.changed();
+			return upload(deps, path);
+		}
+		const done = await download(deps, path, current, stat, true);
+		if (typeof done !== 'object') return null; // edited meanwhile, or changed again on the server
+		return 'error' in done ? done.error : upload(deps, done.copy);
 	}
 	store.state.files.set(path, { hash, mtime: stat.mtime, size: stat.size });
 	passOwnWrite(store.state, res.value);
@@ -74,7 +83,7 @@ const restore: Step = async (deps, path) => {
 // Only where no local file is. If one appeared, or the blob is gone, the next pass sorts it out.
 async function fetchTo(deps: SyncDeps, path: string, hash: string): Promise<ApiError | null> {
 	const done = await download(deps, path, hash, null);
-	return typeof done === 'object' ? done.error : null;
+	return typeof done === 'object' && 'error' in done ? done.error : null;
 }
 
 // The server refused this one file; anything else (401, 5xx, no usable response) would fail for

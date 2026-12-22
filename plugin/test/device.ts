@@ -12,7 +12,7 @@ import { fetchTransport, type Syncd } from './syncd';
 
 export const origin = 'https://syncd.test';
 
-export function deviceOn(syncd: Syncd, local = new MemoryVault()) {
+export function deviceOn(syncd: Syncd, local = new MemoryVault(), name = 'phone') {
 	const raw = { saved: undefined as unknown };
 	const notices: string[] = [];
 	const start = () => {
@@ -43,10 +43,11 @@ export function deviceOn(syncd: Syncd, local = new MemoryVault()) {
 		},
 		pass: (transport: Transport = fetchTransport(origin, syncd.url), limit?: number) =>
 			syncPass({
-				api: new ApiClient(transport, { serverUrl: origin, deviceName: 'phone', token: syncd.token }),
+				api: new ApiClient(transport, { serverUrl: origin, deviceName: name, token: syncd.token }),
 				vault: new NfcVault(local),
 				store: dev.store,
 				notify: (m) => notices.push(m),
+				device: name,
 				limit,
 				massDelete: dev.massDelete,
 			}),

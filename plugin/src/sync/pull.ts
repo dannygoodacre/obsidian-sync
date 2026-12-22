@@ -2,6 +2,7 @@
 
 import { describeError, type ApiClient, type ApiError, type Change } from '../api';
 import { classify, type Classified } from './classify';
+import { saveCopy } from './conflict';
 import { sha256Hex } from './hash';
 import type { NfcVault } from './nfc';
 import type { StateStore } from './state';
@@ -12,60 +13,96 @@ export interface PullDeps {
 	vault: NfcVault;
 	store: StateStore;
 	notify: (message: string) => void;
+	device: string; // names conflict copies
 	limit?: number; // page size; the server's default when unset
 }
 
 const sameStat = (a: FileStat | null, b: FileStat | null): boolean =>
 	a === b || (a !== null && b !== null && a.mtime === b.mtime && a.size === b.size);
 
-type Applied = 'applied' | 'blocked' | 'blob_gone';
+// `copy`: applied, with this device's version saved under that path first.
+type Applied = 'applied' | 'blocked' | 'blob_gone' | { copy: string } | { error: ApiError };
 
 // Downloads a blob to a path and sets its base. `expected` is the local file's stat as last seen
 // (null: no file). It's compared after the download, however long that took, so a file edited or
-// created meanwhile isn't overwritten (PI1).
+// created meanwhile isn't overwritten (PI1). `conflict` means the local content isn't on the server,
+// so it's saved as a copy first; only after the download, so a failed one leaves no stray copy.
 export async function download(
-	{ api, vault, store }: Pick<PullDeps, 'vault' | 'store'> & { api: Pick<ApiClient, 'blob'> },
+	deps: PullDeps,
 	path: string,
 	hash: string,
 	expected: FileStat | null,
-): Promise<Applied | { error: ApiError }> {
+	conflict = false,
+): Promise<Applied> {
+	const { api, vault, store } = deps;
 	const got = await api.blob(hash);
 	if (!got.ok) return { error: got.error };
 	if (got.value === null) return 'blob_gone';
 	if (!sameStat(await vault.stat(path), expected)) return 'blocked';
+	let copy: string | null = null;
+	if (conflict) {
+		copy = await saveCopy(deps, path, await vault.read(path));
+		// An edit since the read isn't in the copy (PI1).
+		if (!sameStat(await vault.stat(path), expected)) return 'blocked';
+	}
 	await vault.write(path, got.value);
 	const stat = await vault.stat(path);
 	if (!stat) throw new Error(`${path} vanished after writing it`);
 	// Only now the download is complete and on disk does the base take its hash (PI5).
 	store.state.files.set(path, { hash, mtime: stat.mtime, size: stat.size });
 	store.changed();
+	return copy === null ? 'applied' : { copy };
+}
+
+// Applies one change. `local` is from the start of the pull and only saves a re-hash while the
+// file's stat still matches: what's at the path now decides, so an edit since then, or a conflict
+// copy this pull wrote there, is never taken for a missing or unchanged file (PI1).
+async function apply(deps: PullDeps, change: Change, local: Classified | undefined): Promise<Applied> {
+	const { vault, store } = deps;
+	const { path, hash } = change;
+	const state = store.state;
+	const base = state.files.get(path);
+	if (hash !== null && base?.hash === hash) return 'applied'; // nothing to pull
+	if (vault.collisions.has(path)) return 'blocked';
+	const now = await vault.stat(path);
+	if (now) {
+		const known = local && sameStat(now, local.stat) ? local.hash : null;
+		const current = known ?? (await sha256Hex(await vault.read(path)));
+		if (current === hash) {
+			// Both sides already hold the same content, as after a PUT whose response was lost.
+			state.files.set(path, { hash, mtime: now.mtime, size: now.size });
+			store.changed();
+			return 'applied';
+		}
+		const edited = current !== base?.hash;
+		if (hash !== null) return download(deps, path, hash, now, edited);
+		// Until the first link ends, a file the server has deleted may be an old copy, not a new
+		// note, so it waits for the user (PAT12).
+		if (!base && !state.linked) return 'blocked';
+		if (!edited) {
+			if (!sameStat(await vault.stat(path), now)) return 'blocked'; // edited while it was hashed (PI1)
+			await vault.moveToTrash(path); // unchanged: it's on the server (PI1)
+		}
+		// An edit beats a delete (PAT6): without a base, the push creates the file again.
+	} else if (hash !== null) {
+		return download(deps, path, hash, null);
+	}
+	state.files.delete(path);
+	store.changed();
 	return 'applied';
 }
 
-// Applies one change where the local file is unchanged, missing, or already what the server has.
-// Anything else is 'blocked'.
-async function apply(deps: PullDeps, change: Change, local: Classified | undefined): Promise<Applied | { error: ApiError }> {
-	const { vault, store } = deps;
-	const state = store.state;
-	const base = state.files.get(change.path);
-	if (change.hash !== null && base?.hash === change.hash) return 'applied'; // nothing to pull
-	if (vault.collisions.has(change.path)) return 'blocked';
-	// Re-stat: an edit since classify would otherwise be overwritten or trashed (PI1).
-	const before = local?.stat ?? null;
-	const now = await vault.stat(change.path);
-	if (local?.status === 'changed' || local?.status === 'new' || !sameStat(now, before)) {
-		// Both sides already hold the same content, as after a PUT whose response was lost.
-		if (now === null || change.hash === null || (await sha256Hex(await vault.read(change.path))) !== change.hash) return 'blocked';
-		state.files.set(change.path, { hash: change.hash, mtime: now.mtime, size: now.size });
-		store.changed();
-		return 'applied';
+// Why the pull stopped before a change: a remote change it can't apply must stay after the cursor,
+// since /v1/changes never lists it again once the cursor has passed it (PI2).
+function describeBlocked({ path, hash }: Change, { vault, store: { state } }: PullDeps): string {
+	// shortcut: a colliding path stops the pull, and so the push, until the user renames a file,
+	// upgrade to syncing the other paths if that's ever seen in practice.
+	if (vault.collisions.has(path)) return `Syncd: sync is waiting: ${path} changed on the server, and two local files share that name. Rename one of them.`;
+	// shortcut: the same for a file deleted elsewhere, upgrade when the first link can ask about it.
+	if (hash === null && !state.files.has(path) && !state.linked) {
+		return `Syncd: sync is waiting: ${path} was deleted on another device but exists here. Choosing what to do with it comes in a later version.`;
 	}
-
-	if (change.hash !== null) return download(deps, change.path, change.hash, before);
-	if (before) await vault.moveToTrash(change.path); // unchanged: it's on the server (PI1)
-	state.files.delete(change.path);
-	store.changed();
-	return 'applied';
+	return `Syncd: sync stopped: ${path} was edited while it was syncing. The next sync picks it up.`;
 }
 
 // One pull: true if it applied every change. Notifies when it stops early, except for a blob that's
@@ -98,24 +135,22 @@ export async function pull(deps: PullDeps): Promise<boolean> {
 			let last: number | null = null; // the seq of the last change applied in this page
 			for (const change of page.changes) {
 				const done = await apply(deps, change, local.get(change.path));
-				if (typeof done === 'object') {
+				if (typeof done === 'object' && 'error' in done) {
 					notify(`Syncd: sync failed: ${describeError(done.error)}`);
 					return false; // the cursor stays before this page (PI2)
 				}
 				// The listing moved on: the next pass sees the newer change, so keep the cursor (PI2).
 				if (done === 'blob_gone') return false;
 				if (done === 'blocked') {
-					// shortcut: a remote change to a locally changed, new or colliding file stops the pull
-					// here, and so the push, since skipping it would move the cursor past a change
-					// /v1/changes never lists again; upgrade when conflict copies are added.
 					if (last !== null) state.cursor = last; // every change up to `last` is applied (PI2)
-					notify(`Syncd: sync is waiting: ${change.path} changed on the server and also has local changes. Resolving that comes in a later version.`);
+					notify(describeBlocked(change, deps));
 					return false;
 				}
 				last = change.seq;
 			}
 			// Every change in the page is applied; the cursor is saved with them, never before (PI2).
 			state.cursor = page.next;
+			if (!page.more) state.linked = true; // the whole listing is applied: a first link ends here
 			store.changed();
 			if (!page.more) return true;
 			since = page.next;

@@ -182,6 +182,7 @@ test('state round-trips through data.json beside the settings', async () => {
 	await a.state.load();
 	a.state.state.epoch = epoch;
 	a.state.state.cursor = 7;
+	a.state.state.linked = true;
 	a.state.state.files.set('__proto__', { hash: 'a'.repeat(64), mtime: 1.5, size: 3 });
 	a.state.state.skipped.set('big.bin', 'too_large');
 	await a.state.flush();
@@ -223,6 +224,7 @@ test('a corrupt or wrongly shaped sync part falls back to an empty state with on
 		[],
 		{ ...good, epoch: 'nope' },
 		{ ...good, cursor: -1 },
+		{ ...good, linked: 'yes' },
 		{ ...good, files: [] },
 		{ ...good, files: { 'n.md': { hash: 'A'.repeat(64), mtime: 1, size: 1 } } },
 		{ ...good, files: { 'n.md': { hash: 'a'.repeat(64), mtime: '1', size: 1 } } },
