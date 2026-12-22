@@ -8,7 +8,7 @@ import { sha256Hex } from './hash';
 import type { NfcVault } from './nfc';
 import type { Problem } from './passes';
 import type { StateStore } from './state';
-import type { FileStat } from './vault';
+import type { FileStat, Vault } from './vault';
 
 export interface PullDeps {
 	api: Pick<ApiClient, 'changes' | 'blob'>;
@@ -22,6 +22,13 @@ export interface PullDeps {
 
 const sameStat = (a: FileStat | null, b: FileStat | null): boolean =>
 	a === b || (a !== null && b !== null && a.mtime === b.mtime && a.size === b.size);
+
+// The file as it is with any unsaved typing in it. Without that, a note open in an editor looks unchanged,
+// and Obsidian then merges the typing into the new content, dropping what doesn't fit (PI1).
+async function statWithTyping(vault: Vault, path: string): Promise<FileStat | null> {
+	await vault.saveEditors(path);
+	return vault.stat(path);
+}
 
 // `copy`: applied, with this device's version saved under that path first. `clash`: not applied,
 // because of the local file at that path.
@@ -56,12 +63,12 @@ export async function download(
 		// If the file is there now it was created meanwhile, which the next line catches.
 		if (clash !== null && !(await vault.stat(path))) return { clash };
 	}
-	if (!sameStat(await vault.stat(path), expected)) return 'blocked';
+	if (!sameStat(await statWithTyping(vault, path), expected)) return 'blocked';
 	let copy: string | null = null;
 	if (conflict) {
 		copy = await saveCopy(deps, path, await vault.read(path));
 		// An edit since the read isn't in the copy (PI1).
-		if (!sameStat(await vault.stat(path), expected)) return 'blocked';
+		if (!sameStat(await statWithTyping(vault, path), expected)) return 'blocked';
 	}
 	await vault.write(path, got.value);
 	const stat = await vault.stat(path);
@@ -82,7 +89,7 @@ async function apply(deps: PullDeps, change: Change, local: Classified | undefin
 	const base = state.files.get(path);
 	if (hash !== null && base?.hash === hash) return 'applied'; // nothing to pull
 	if (vault.collisions.has(path)) return 'blocked';
-	const now = await vault.stat(path);
+	const now = await statWithTyping(vault, path);
 	if (now) {
 		const known = local && sameStat(now, local.stat) ? local.hash : null;
 		const current = known ?? (await sha256Hex(await vault.read(path)));
@@ -98,7 +105,7 @@ async function apply(deps: PullDeps, change: Change, local: Classified | undefin
 		// note, so it waits for the user (PAT12).
 		if (!base && !state.linked) return 'blocked';
 		if (!edited) {
-			if (!sameStat(await vault.stat(path), now)) return 'blocked'; // edited while it was hashed (PI1)
+			if (!sameStat(await statWithTyping(vault, path), now)) return 'blocked'; // edited while it was hashed (PI1)
 			await vault.moveToTrash(path); // unchanged: it's on the server (PI1)
 		}
 		// An edit beats a delete (PAT6): without a base, the push creates the file again.

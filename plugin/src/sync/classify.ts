@@ -5,8 +5,18 @@ import type { FileStat } from './vault';
 
 export type LocalStatus = 'unchanged' | 'changed' | 'new' | 'deleted';
 
-// More local deletes than this in one pass wait for the user (PI6).
+// More local deletes than this within the window wait for the user (PI6). Not per pass: passes start
+// on their own, so files that go slowly are spread over many.
 const MAX_DELETES = 20;
+const WINDOW_MS = 10 * 60_000;
+
+// abs: a clock set back must not keep a delete recent for hours.
+export const isRecent = (at: number): boolean => Math.abs(Date.now() - at) < WINDOW_MS;
+
+// How many files this device deleted on the server within the window without asking. One that still
+// has a base is missing or back, not deleted there: its request failed, or it was restored.
+export const sentRecently = ({ recentDeletes, files }: SyncState): number =>
+	[...recentDeletes].filter(([path, at]) => isRecent(at) && !files.has(path)).length;
 
 export interface Classified {
 	status: LocalStatus;
@@ -75,7 +85,7 @@ export async function classify(
 	const synced = state.files.size - (missing.length - deleted.length); // a moved file counts on neither side
 	// PI6: a vault that didn't load looks like this too, and must not wipe the server. Marked here
 	// because the pull and the uploads add bases, after which "every file" may no longer be true.
-	if (deleted.length > MAX_DELETES || deleted.length === synced || deleted.some((b) => b.held)) {
+	if (deleted.length + sentRecently(state) > MAX_DELETES || deleted.length === synced || deleted.some((b) => b.held)) {
 		for (const base of deleted) base.held = true;
 	}
 	return out;

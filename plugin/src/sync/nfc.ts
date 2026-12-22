@@ -40,6 +40,10 @@ export class NfcVault implements Vault {
 		return this.local.read(this.name(path));
 	}
 
+	saveEditors(path: string): Promise<void> {
+		return this.local.saveEditors(this.name(path));
+	}
+
 	async write(path: string, data: ArrayBuffer): Promise<void> {
 		const name = this.name(path);
 		await this.local.write(name, data);

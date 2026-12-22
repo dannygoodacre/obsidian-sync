@@ -17,16 +17,16 @@ export function deviceOn(syncd: Syncd, local = new MemoryVault(), name = 'phone'
 	const raw = { saved: undefined as unknown };
 	const notices: string[] = [];
 	const start = () => {
-		const asked: { paths: string[]; answer: (a: Answer) => Promise<void> }[] = [];
+		const asked: { paths: string[]; sent: number; answer: (a: Answer) => Promise<void> }[] = [];
 		const passesAsked = { count: 0 };
 		return {
 			store: new StateStore(new DataFile({ loadData: () => Promise.resolve(raw.saved), saveData: (d) => Promise.resolve(void (raw.saved = structuredClone(d))) }), () => undefined),
 			asked, // each dialog shown, with a way to answer it
 			passesAsked, // how often an answer triggered a pass; tests run that pass themselves
 			massDelete: new MassDelete(
-				(paths) =>
+				(paths, sent) =>
 					new Promise((resolve) => {
-						asked.push({ paths, answer: (a) => (resolve(a), new Promise((r) => setTimeout(r, 0))) });
+						asked.push({ paths, sent, answer: (a) => (resolve(a), new Promise((r) => setTimeout(r, 0))) });
 					}),
 				() => passesAsked.count++,
 			),

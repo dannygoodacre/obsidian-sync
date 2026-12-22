@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, expect, test, vi } from 'vitest';
+import type { App } from 'obsidian';
 import { sha256Hex } from '../src/sync/hash';
 import { bytes } from './memory-vault';
 
@@ -28,16 +29,22 @@ vi.mock('obsidian', () => {
 		unload() { this.onunload(); for (const f of this.cleanups) f(); }
 	}
 	class Modal {
+		onClose() {}
+		close() { this.onClose(); }
 		contentEl = { createEl: (_: string, o?: { text: string }) => { if (o) shown.dialog.push(o.text); return this.contentEl; }, empty: () => undefined };
 		setTitle(t: string) { shown.dialog.push(t); }
 		onOpen() {}
 		open() { this.onOpen(); }
 	}
+	class Setting {
+		addButton() { return this; }
+	}
 	const stub = () => class {};
-	return { Modal, Plugin: Component, Notice: class { constructor(m: string) { shown.notices.push(m); } }, PluginSettingTab: stub(), Setting: stub(), TFolder: stub(), requestUrl: (r: { url: string }) => request(r) };
+	return { Modal, Plugin: Component, Notice: class { constructor(m: string) { shown.notices.push(m); } }, PluginSettingTab: stub(), Setting: Setting, TextFileView: stub(), TFolder: stub(), requestUrl: (r: { url: string }) => request(r) };
 });
 
 const { default: SyncdPlugin } = await import('../src/main');
+const { MassDeleteModal } = await import('../src/mass-delete-modal');
 
 let request: (r: { url: string }) => Promise<{ status: number; arrayBuffer: ArrayBuffer }>;
 let listings: number; // one per pass: an empty or short listing has one page
@@ -79,7 +86,7 @@ function fakeApp() {
 	let ready: () => void = () => undefined;
 	const app = {
 		secretStorage: { getSecret: () => 'token' as string | null },
-		workspace: { onLayoutReady: (f: () => void) => { ready = f; } },
+		workspace: { onLayoutReady: (f: () => void) => { ready = f; }, iterateAllLeaves: () => undefined },
 		vault: {
 			getFiles: () => [...files.values()],
 			getFileByPath: (p: string) => files.get(p) ?? null,
@@ -212,4 +219,36 @@ test('"Sync now" shows a problem again that automatic passes keep quiet about', 
 	plugin.commands.get('sync-now')?.();
 	await settled(plugin);
 	expect(shown.notices).toHaveLength(2);
+});
+
+// PI3: requestUrl has no timeout, so without one a lost connection stops sync until a restart.
+test('PI3: a request that never settles is given up after 5 minutes, and the next pass tries again', async () => {
+	const { plugin, ready } = await start();
+	const answer = request;
+	const late: ((e: Error) => void)[] = [];
+	request = () => new Promise((_, reject) => { late.push(reject); });
+	ready();
+	await vi.advanceTimersByTimeAsync(299_999);
+	expect(late).toHaveLength(1); // the minute's passes wait for it
+	expect(shown.notices).toEqual([]);
+	request = answer;
+	await vi.advanceTimersByTimeAsync(1);
+	expect(shown.notices).toEqual(['Syncd: sync failed: server unreachable (no answer within 5 minutes).']);
+	await settled(plugin); // the pass queued behind it
+	expect(plugin.passes.lastSuccess).not.toBeNull();
+	for (const reject of late) reject(new Error('too late')); // unhandled, this would fail the run
+	await new Promise((r) => setImmediate(r));
+	plugin.unload();
+	expect(vi.getTimerCount()).toBe(0); // each request's timer went when it settled
+});
+
+test('the mass-delete dialog says how many files are already gone', () => {
+	const text = (paths: string[], sent: number) => {
+		shown.dialog.length = 0;
+		new MassDeleteModal({} as App, paths, sent, () => undefined).open();
+		return shown.dialog;
+	};
+	expect(text(['n.md'], 20)).toContain('20 other files were already deleted on the server in the last 10 minutes.');
+	expect(text(['n.md'], 1)).toContain('1 other file was already deleted on the server in the last 10 minutes.');
+	expect(text(['n.md'], 0).join()).not.toContain('already deleted');
 });

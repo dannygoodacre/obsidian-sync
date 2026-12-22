@@ -2,7 +2,7 @@
 
 import { describeError, type ApiClient, type ApiError, type WriteResult } from '../api';
 import { clashingWith } from './clash';
-import { classify } from './classify';
+import { classify, isRecent, sentRecently } from './classify';
 import { sha256Hex } from './hash';
 import type { MassDelete } from './mass-delete';
 import { describeClash, download, failed, pull, type PullDeps } from './pull';
@@ -121,7 +121,7 @@ const isAboutOneFile = (e: ApiError): boolean => e.kind === 'status' && e.status
 
 async function push(deps: SyncDeps): Promise<boolean> {
 	const { vault, store, notify, problem, massDelete, manual } = deps;
-	const { files, skipped } = store.state;
+	const { files, skipped, recentDeletes } = store.state;
 	const isHeld = (path: string) => files.get(path)?.held === true;
 	try {
 		const local = await classify(vault, store.state, notify); // again: the pull changed files and bases
@@ -138,7 +138,18 @@ async function push(deps: SyncDeps): Promise<boolean> {
 			else if (isHeld(path) && !massDelete.confirmed.has(path)) held.push(path);
 			else deletes.push(path);
 		}
-		massDelete.ask(held);
+		// Confirming clears the count, or the next ordinary delete would ask again (PI6).
+		massDelete.ask(held, sentRecently(store.state), () => recentDeletes.clear());
+
+		if (deletes.length > 0) {
+			// Expired ones go only now, so that expiring doesn't make an idle pass write data.json.
+			for (const [path, at] of recentDeletes) if (!isRecent(at)) recentDeletes.delete(path);
+			for (const path of deletes) {
+				if (files.get(path)?.movedTo === undefined && !massDelete.confirmed.has(path)) recentDeletes.set(path, Date.now());
+				else recentDeletes.delete(path);
+			}
+			await store.flush(); // before they're sent, so being killed partway doesn't lose the count (PI6)
+		}
 
 		const clashes = clashingWith(deletes);
 		const uploads = edited.filter((path) => {

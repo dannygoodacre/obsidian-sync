@@ -52,10 +52,13 @@ export interface SyncState {
 	linked?: true;
 	files: Map<string, Base>;
 	skipped: Map<string, Skipped>;
+	// When this device last sent each delete nobody was asked about, in ms. Saved, because iOS restarts
+	// the app often and a slow mass delete must not start again from zero each time (PI6).
+	recentDeletes: Map<string, number>;
 }
 
 export function emptyState(): SyncState {
-	return { epoch: null, cursor: 0, files: new Map(), skipped: new Map() };
+	return { epoch: null, cursor: 0, files: new Map(), skipped: new Map(), recentDeletes: new Map() };
 }
 
 function isBase(v: unknown): v is Base {
@@ -69,6 +72,8 @@ function isBase(v: unknown): v is Base {
 		(v.movedTo === undefined || typeof v.movedTo === 'string')
 	);
 }
+
+const isTime = (v: unknown): v is number => Number.isFinite(v);
 
 function isSkipped(v: unknown): v is Skipped {
 	return (
@@ -102,14 +107,22 @@ export function parseState(raw: unknown): SyncState | null {
 	const { epoch, cursor, linked } = raw;
 	const files = parseMap(raw.files, isBase);
 	const skipped = parseMap(withReason(raw.skipped), isSkipped);
-	if (!(epoch === null || (typeof epoch === 'string' && EPOCH.test(epoch))) || !isSeq(cursor) || !(linked === undefined || linked === true) || !files || !skipped) {
+	const recentDeletes = parseMap(raw.recentDeletes ?? {}, isTime); // 0.5.0 and earlier have none
+	if (!(epoch === null || (typeof epoch === 'string' && EPOCH.test(epoch))) || !isSeq(cursor) || !(linked === undefined || linked === true) || !files || !skipped || !recentDeletes) {
 		return null;
 	}
-	return { epoch, cursor, linked, files, skipped };
+	return { epoch, cursor, linked, files, skipped, recentDeletes };
 }
 
 function serialise(s: SyncState): unknown {
-	return { epoch: s.epoch, cursor: s.cursor, linked: s.linked, files: Object.fromEntries(s.files), skipped: Object.fromEntries(s.skipped) };
+	return {
+		epoch: s.epoch,
+		cursor: s.cursor,
+		linked: s.linked,
+		files: Object.fromEntries(s.files),
+		skipped: Object.fromEntries(s.skipped),
+		recentDeletes: Object.fromEntries(s.recentDeletes),
+	};
 }
 
 const SAVE_DELAY_MS = 5000;

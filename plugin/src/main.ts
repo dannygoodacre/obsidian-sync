@@ -1,5 +1,5 @@
-import { Notice, Plugin, PluginSettingTab, requestUrl, TFolder, type TAbstractFile, type TFile, type SettingDefinitionItem, type Vault } from 'obsidian';
-import { ApiClient, describeConnection, testConnection, type Transport } from './api';
+import { Notice, Plugin, PluginSettingTab, requestUrl, TextFileView, TFolder, type TAbstractFile, type TFile, type SettingDefinitionItem, type Vault, type Workspace } from 'obsidian';
+import { ApiClient, describeConnection, givingUp, testConnection, type Transport } from './api';
 import { DataFile } from './data';
 import { MassDeleteModal } from './mass-delete-modal';
 import { SettingsStore, deviceNameError, isSettingKey, serverUrlError } from './settings';
@@ -15,14 +15,17 @@ const INCOMPLETE = 'Set a valid server URL, device name and token first.';
 const FULL_PASS_MS = 60_000;
 
 // throw: false so a 4xx/5xx resolves and api.ts can read the error body.
-const obsidianTransport: Transport = async (req) => {
+const obsidianTransport: Transport = givingUp(async (req) => {
 	const res = await requestUrl({ ...req, throw: false });
 	return { status: res.status, body: res.arrayBuffer };
-};
+});
 
 // The engine's Vault over Obsidian's, which keeps Obsidian's file cache and events in step.
 export class ObsidianVault implements SyncVault {
-	constructor(private readonly vault: Vault) {}
+	constructor(
+		private readonly vault: Vault,
+		private readonly workspace: Workspace,
+	) {}
 
 	// getFiles() is Obsidian's index, which already leaves out dot-folders; filtered anyway so the
 	// engine only sees paths the server accepts.
@@ -37,6 +40,17 @@ export class ObsidianVault implements SyncVault {
 
 	read(path: string): Promise<ArrayBuffer> {
 		return this.vault.readBinary(this.file(path));
+	}
+
+	// Every pane, in turn: save() writes nothing for one with no unsaved typing.
+	// shortcut: an editor inside another note or a canvas isn't a pane, so its typing isn't saved, upgrade
+	// if Obsidian's public API ever lists those.
+	async saveEditors(path: string): Promise<void> {
+		const views: TextFileView[] = [];
+		this.workspace.iterateAllLeaves(({ view }) => {
+			if (view instanceof TextFileView && view.file?.path === path) views.push(view);
+		});
+		for (const view of views) await view.save();
 	}
 
 	async write(path: string, data: ArrayBuffer): Promise<void> {
@@ -97,7 +111,7 @@ export default class SyncdPlugin extends Plugin {
 	data = new DataFile(this);
 	store = new SettingsStore(this.data, this.app.secretStorage);
 	state = new StateStore(this.data, (message) => new Notice(message));
-	syncVault = new NfcVault(new ObsidianVault(this.app.vault));
+	syncVault = new NfcVault(new ObsidianVault(this.app.vault, this.app.workspace));
 	passes = new Passes(
 		(run) => this.pass(run),
 		(message) => new Notice(message),
@@ -106,9 +120,9 @@ export default class SyncdPlugin extends Plugin {
 
 	modal: MassDeleteModal | null = null;
 	massDelete = new MassDelete(
-		(paths) =>
+		(paths, sent) =>
 			new Promise((resolve) => {
-				this.modal = new MassDeleteModal(this.app, paths, resolve);
+				this.modal = new MassDeleteModal(this.app, paths, sent, resolve);
 				this.modal.open();
 			}),
 		() => void this.sync(false),

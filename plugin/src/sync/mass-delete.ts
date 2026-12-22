@@ -12,7 +12,7 @@ export class MassDelete {
 	private dismissed = false;
 
 	constructor(
-		private readonly show: (paths: string[]) => Promise<Answer>,
+		private readonly show: (paths: string[], sent: number) => Promise<Answer>,
 		private readonly answered: () => void, // starts a pass
 	) {}
 
@@ -28,17 +28,19 @@ export class MassDelete {
 		}
 	}
 
-	// Returns at once: waiting for an answer would hold the pass open (PI3).
-	ask(paths: string[]): void {
+	// Returns at once: waiting for an answer would hold the pass open (PI3). `sent`: how many files were
+	// deleted on the server before this question.
+	ask(paths: string[], sent: number, onDelete: () => void): void {
 		if (paths.length === 0) this.dismissed = false; // resolved: a later mass delete is a new question
 		if (paths.length === 0 || this.open || this.dismissed) return;
 		this.open = true;
-		void this.show(paths).then((answer) => {
+		void this.show(paths, sent).then((answer) => {
 			this.open = false;
 			if (answer === null) {
 				this.dismissed = true;
 				return;
 			}
+			if (answer === 'delete') onDelete();
 			for (const path of paths) (answer === 'delete' ? this.confirmed : this.restoring).add(path);
 			this.answered();
 		});
