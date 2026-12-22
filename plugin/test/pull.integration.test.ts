@@ -1,14 +1,10 @@
 import { afterEach, beforeEach, expect, test, vi } from 'vitest';
-import { ApiClient, type Change, type HttpResponse, type Transport } from '../src/api';
-import { DataFile } from '../src/data';
+import { type Change, type HttpResponse, type Transport } from '../src/api';
 import { sha256Hex } from '../src/sync/hash';
-import { NfcVault } from '../src/sync/nfc';
-import { pull } from '../src/sync/pull';
-import { StateStore, parseState } from '../src/sync/state';
+import { deviceOn, origin } from './device';
 import { MemoryVault, bytes } from './memory-vault';
 import { fetchTransport, startSyncd, type Syncd } from './syncd';
 
-const origin = 'https://syncd.test';
 let syncd: Syncd;
 
 beforeEach(async () => {
@@ -48,28 +44,7 @@ async function listing(): Promise<Change[]> {
 	return ((await res.json()) as { changes: Change[] }).changes;
 }
 
-// A device: an in-memory vault, and its data.json behind the real StateStore.
-function device(local = new MemoryVault()) {
-	const raw = { saved: undefined as unknown };
-	const store = new StateStore(new DataFile({ loadData: () => Promise.resolve(raw.saved), saveData: (d) => Promise.resolve(void (raw.saved = structuredClone(d))) }), () => undefined);
-	const notices: string[] = [];
-	const dev = {
-		local,
-		store,
-		notices,
-		// What a restart would load: only what was saved counts (PI2).
-		saved: () => parseState((raw.saved as { sync?: unknown } | undefined)?.sync),
-		pass: (transport: Transport = fetchTransport(origin, syncd.url), limit?: number) =>
-			pull({
-				api: new ApiClient(transport, { serverUrl: origin, deviceName: 'phone', token: syncd.token }),
-				vault: new NfcVault(local),
-				store,
-				notify: (m) => notices.push(m),
-				limit,
-			}),
-	};
-	return dev;
-}
+const device = (local?: MemoryVault) => deviceOn(syncd, local);
 
 const text = (b: ArrayBuffer | undefined) => (b ? new TextDecoder().decode(b) : undefined);
 const contents = (v: MemoryVault) => Object.fromEntries([...v.files].map(([p, f]) => [p, new Uint8Array(f.data)]));

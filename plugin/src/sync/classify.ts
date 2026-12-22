@@ -1,9 +1,12 @@
 import { sha256Hex } from './hash';
 import type { NfcVault } from './nfc';
-import type { SyncState } from './state';
+import type { Base, SyncState } from './state';
 import type { FileStat } from './vault';
 
 export type LocalStatus = 'unchanged' | 'changed' | 'new' | 'deleted';
+
+// More local deletes than this in one pass wait for the user (PI6).
+const MAX_DELETES = 20;
 
 export interface Classified {
 	status: LocalStatus;
@@ -12,7 +15,8 @@ export interface Classified {
 }
 
 // Changed: the current hash differs from the base. New: no base. Deleted: a base but no file.
-// Updates `state` in place (touched files' stat, Unicode collisions); the pass's flush saves it.
+// Updates `state` in place (touched files' stat, Unicode collisions, held deletes); the pass's
+// flush saves it.
 export async function classify(
 	vault: NfcVault,
 	state: SyncState,
@@ -27,6 +31,7 @@ export async function classify(
 			out.set(path, { status: 'new', stat, hash: null });
 			continue;
 		}
+		delete base.held; // it's back, so there is no delete to hold
 		if (stat.mtime === base.mtime && stat.size === base.size) {
 			// shortcut: an edit that keeps both mtime and size reads as unchanged until the file next
 			// changes, upgrade to re-hashing every file if that's ever seen in practice.
@@ -48,9 +53,17 @@ export async function classify(
 		notify(`Syncd: skipped ${names.join(', ')}: the names differ only in Unicode form. Rename all but one to sync it.`);
 	}
 
-	for (const path of state.files.keys()) {
+	const deleted: Base[] = [];
+	for (const [path, base] of state.files) {
 		// A colliding path isn't deleted: its files are still there, just not synced (PI1).
-		if (!out.has(path) && !vault.collisions.has(path)) out.set(path, { status: 'deleted', stat: null, hash: null });
+		if (out.has(path) || vault.collisions.has(path)) continue;
+		out.set(path, { status: 'deleted', stat: null, hash: null });
+		deleted.push(base);
+	}
+	// PI6: a vault that didn't load looks like this too, and must not wipe the server. Marked here
+	// because the pull and the uploads add bases, after which "every file" may no longer be true.
+	if (deleted.length > MAX_DELETES || deleted.length === state.files.size || deleted.some((b) => b.held)) {
+		for (const base of deleted) base.held = true;
 	}
 	return out;
 }
