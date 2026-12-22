@@ -130,6 +130,11 @@ Obsidian's rename event becomes a push of the new path and a delete of the old o
 - On Linux, `data.json` holds only the secret's name (`tokenSecret`), and the token appears nowhere in the vault folder or in plain text under `~/.config/obsidian`. Where Obsidian keeps it exactly (probably encrypted by the OS) wasn't traced. iOS runs the same code, but its storage couldn't be inspected.
 - Test connection reports "Connected to syncd" on both devices against a `syncd` served over Tailscale.
 
+**Checked in P2** (2026-12-22, Syncd 0.2.0 on Linux and iOS, against a `syncd` served over Tailscale):
+- Both devices downloaded every file from the server: notes, an accented file name, nested folders and an image. On Linux each file matched the server's hash.
+- Changes made on the server arrived by the startup pass on Linux and by "Sync now" on iOS. On Linux, the file deleted on the server was intact in the vault's `.trash`.
+- With a local edit to a file that had also changed on the server, iOS applied the change before it, then stopped without requesting the server's version. Once the edit was undone, the next pass applied that file and the one after it (PI1, PI2).
+
 **Still to check**, in the ticket that first relies on it:
 - Which event fires when the app returns to the foreground on iOS (#55).
 - Whether renaming a folder fires one rename event per file (#54).
@@ -158,7 +163,7 @@ plugin/test/                Vitest: unit tests on the in-memory vault, integrati
 Each milestone ends with every acceptance test for it passing.
 
 - [x] **P1: Scaffold.** Project, CI, settings, Test connection, release pipeline, and a BRAT install on Linux and iPhone. Records what P1 checked in §9.
-- [ ] **P2: Pull.** Local state, the pull half of §5 for a device with no local changes, and first link into an empty vault.
+- [x] **P2: Pull.** Local state, the pull half of §5 for a device with no local changes, and first link into an empty vault.
 - [ ] **P3: Push.** Triggers, the push half of §5, conflicts, renames and skipped files.
 - [ ] **P4: First link and hardening.** §7 reconciliation (including an epoch change), the deleted-elsewhere modal, and syncing the real vault between the desktop and the iPhone.
 

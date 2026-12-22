@@ -12,7 +12,8 @@ In development, not yet usable.
 | Server: HTTP API (M2) | Done |
 | Server: config, shutdown, GC ticker (M3) | Done |
 | Plugin: settings and Test connection (P1) | Done |
-| Plugin: sync (P2–P4) | Not started |
+| Plugin: pull (P2) | Done |
+| Plugin: push, conflicts and first link (P3–P4) | Not started |
 
 ## Repository layout
 
