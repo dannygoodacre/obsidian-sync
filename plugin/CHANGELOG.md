@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.3.1](https://github.com/dannygoodacre/obsidian-syncd/compare/0.3.0...0.3.1) (2026-12-22)
+
+
+### Bug Fixes
+
+* **plugin:** ask again after a mass-delete answer has been used ([#74](https://github.com/dannygoodacre/obsidian-syncd/issues/74)) ([e8e65f5](https://github.com/dannygoodacre/obsidian-syncd/commit/e8e65f57b7749d0e13596a12d2a7bf7c008c163e08d8823af23e6e3a86e81789))
+
 ## [0.3.0](https://github.com/dannygoodacre/obsidian-syncd/compare/0.2.0...0.3.0) (2026-12-22)
 
 
