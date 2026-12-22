@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.4.0](https://github.com/dannygoodacre/obsidian-syncd/compare/0.3.1...0.4.0) (2026-12-22)
+
+
+### Features
+
+* **plugin:** keep both versions when a file changes on two devices ([#76](https://github.com/dannygoodacre/obsidian-syncd/issues/76)) ([5f96ee9](https://github.com/dannygoodacre/obsidian-syncd/commit/5f96ee9a50f9dcfc304d428eedfdfbee1685a000ad9101f5d39e7da3b8f03f0c))
+
 ## [0.3.1](https://github.com/dannygoodacre/obsidian-syncd/compare/0.3.0...0.3.1) (2026-12-22)
 
 
