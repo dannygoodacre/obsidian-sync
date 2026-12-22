@@ -84,9 +84,10 @@ const isAboutOneFile = (e: ApiError): boolean => e.kind === 'status' && e.status
 async function push(deps: SyncDeps): Promise<void> {
 	const { vault, store, notify, massDelete } = deps;
 	const { files } = store.state;
+	const isHeld = (path: string) => files.get(path)?.held === true;
 	try {
 		const local = await classify(vault, store.state, notify); // again: the pull changed files and bases
-		massDelete.keepOnly((path) => local.get(path)?.status === 'deleted');
+		massDelete.keepOnly(isHeld); // classify has just unheld every file that's back
 
 		const uploads: [Step, string][] = [];
 		const deletes: [Step, string][] = [];
@@ -95,7 +96,7 @@ async function push(deps: SyncDeps): Promise<void> {
 			if (status === 'changed' || status === 'new') uploads.push([upload, path]);
 			else if (status !== 'deleted') continue;
 			else if (massDelete.restoring.has(path)) deletes.push([restore, path]);
-			else if (files.get(path)?.held && !massDelete.confirmed.has(path)) held.push(path);
+			else if (isHeld(path) && !massDelete.confirmed.has(path)) held.push(path);
 			else deletes.push([remove, path]);
 		}
 		massDelete.ask(held);
@@ -114,6 +115,8 @@ async function push(deps: SyncDeps): Promise<void> {
 			notify(`Syncd: ${path} wasn't synced: ${describeError(error)}`);
 		}
 	} finally {
+		// Used answers go now, not at the next pass: the files may be deleted again before it (PI6).
+		massDelete.keepOnly(isHeld);
 		await store.flush();
 	}
 }

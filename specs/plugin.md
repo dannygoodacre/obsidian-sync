@@ -103,6 +103,7 @@ A confirmed write whose `seq` is exactly `cursor + 1` moves the cursor to it: th
 - **Delete** covers only the paths that were listed, and lapses for a file that comes back. Every `DELETE` first checks that the file is still missing locally.
 - **Restore** downloads each file's base hash to its path and sets the base, unless a local file has appeared there (PI1). A blob `404` leaves the file for the next pass.
 - Closing the dialog without answering changes nothing. It's shown again on the next "Sync now" or plugin load, not on every pass, and there is never more than one.
+- An answer is used once: when its files have been deleted or restored, deleting them again asks again.
 - The pass doesn't wait for the dialog (PI3). An answer triggers a pass.
 
 ## 6. Conflicts

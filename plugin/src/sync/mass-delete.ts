@@ -21,10 +21,10 @@ export class MassDelete {
 		this.dismissed = false;
 	}
 
-	// An answer stops counting once its file is back, so it can't approve a later delete.
-	keepOnly(isDeleted: (path: string) => boolean): void {
+	// An answer lasts only as long as the hold it was given for, so it can't settle a later delete.
+	keepOnly(isHeld: (path: string) => boolean): void {
 		for (const answers of [this.confirmed, this.restoring]) {
-			for (const path of answers) if (!isDeleted(path)) answers.delete(path);
+			for (const path of answers) if (!isHeld(path)) answers.delete(path);
 		}
 	}
 
