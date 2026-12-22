@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.3.0](https://github.com/dannygoodacre/obsidian-syncd/compare/0.2.0...0.3.0) (2026-12-22)
+
+
+### Features
+
+* **plugin:** push local creates, edits and deletes ([#72](https://github.com/dannygoodacre/obsidian-syncd/issues/72)) ([e7e809a](https://github.com/dannygoodacre/obsidian-syncd/commit/e7e809a50f9eed41f07135a71362cacfc69e2b990bfade9609e86750d496263e))
+
 ## [0.2.0](https://github.com/dannygoodacre/obsidian-syncd/compare/0.1.0...0.2.0) (2026-12-21)
 
 
