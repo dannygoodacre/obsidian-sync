@@ -50,12 +50,12 @@ One object under `sync` in `data.json`, beside the settings, saved with `saveDat
 - `epoch`: the server epoch the cursor belongs to.
 - `cursor`: the `seq` up to which every server change is applied here (PI2).
 - `linked`: `true` once this device has fully caught up with the server at least once, meaning a pull has applied every page of changes (2026-12-22). Until then the device is in its first link, and a local file that the server lists as deleted may be an old copy rather than a new note, so it waits for the user (§7). A saved `epoch` doesn't prove the first link finished, because it's saved with the first page. State from 0.3.1 or earlier has no `linked`, so it counts as unfinished until the next complete pull.
-- `files`: for each synced path, the **base**: the hash both sides last agreed on, plus the local `mtime` and `size` when that hash was last seen. The `mtime` and `size` are only a cache for skipping re-hashes: a file whose `mtime` or `size` differs is re-hashed, and if the hash still matches they are refreshed. That isn't a base change. A base can also be marked as held: its file is missing locally and the delete waits for the user (PI6).
+- `files`: for each synced path, the **base**: the hash both sides last agreed on, plus the local `mtime` and `size` when that hash was last seen. The `mtime` and `size` are only a cache for skipping re-hashes: a file whose `mtime` or `size` differs is re-hashed, and if the hash still matches they are refreshed. That isn't a base change. A base can also be marked as held: its file is missing locally and the delete waits for the user (PI6). Or it can be marked as moved, with the new path (`movedTo`, 2026-12-22): its file is missing locally, but one with exactly the base's hash is at that path (§8). Every pass checks the mark again and drops it once that file is gone or its content differs; it goes with the base when the old path is deleted on the server.
 - `skipped`: paths left out of sync and why (`too_large`, `case_collision`, `path_conflict`, `unicode_collision`).
 
 Paths are matched in NFC, as the server stores them: every path the engine sees and every key in `files` and `skipped` is the NFC form (`String.prototype.normalize('NFC')`). Local files keep their names: reads and writes of an NFC path go to the local file whose NFC form matches, and a path with no local file is created under its NFC name. If two local files have the same NFC form, the engine sees neither, the NFC path goes in `skipped` as `unicode_collision`, and one notice names both files.
 
-A file is **locally changed** if its current hash differs from its base, **new** if it has no base, and **locally deleted** if it has a base but no file.
+A file is **locally changed** if its current hash differs from its base, **new** if it has no base, and **locally deleted** if it has a base but no file, unless it was **moved** (§8).
 
 ## 4. Sync triggers
 
@@ -82,15 +82,21 @@ Mobile plugins run only while Obsidian is open; there is no background sync.
 
 "Local" is the file as it is when the change is applied, not when the pass began, so an edit made during the pull counts. If the file changes while its own change is being applied, nothing is overwritten or trashed: the pull stops before that change with a notice, and the next pass handles it (PI1). A pull also stops, with a notice, before a change to a `unicode_collision` path, and before a tombstone that waits for the deleted-elsewhere question.
 
+**Names that clash on this device** (2026-12-22). A download to a path with no local file first checks what the filesystem has under that name and its folders' names. A filesystem that ignores case can't hold `note.md` beside `Note.md`, and none can hold a file and a folder of one name.
+
+- A folder in the way that holds no file at all, hidden ones included, is moved to Obsidian's trash. A rename on another device leaves such folders behind.
+- Anything else is left alone (PI1). The pull stops before that change with a notice naming both paths, and goes on once the user has renamed or moved the local file.
+- The same check covers a `412` on a `DELETE` and restoring held files. There the path is left for the next pass, with the same notice, and the other paths carry on.
+
 If a blob is `404`, the file changed again after the listing; end the pass without saving the cursor, and the next pass picks up the newer change. Save `cursor` at the last change applied, never past one that isn't, in the same save as the bases it covers (PI2). Usually that is the end of a page; a pass that stops partway through a page saves it at the last change it applied.
 
-**Push.** Only after a pull that applied every change: if it ended early, nothing is pushed in that pass. For each locally changed, new or deleted path, uploads before deletes:
+**Push.** Only after a pull that applied every change: if it ended early, nothing is pushed in that pass. For each locally changed, new, deleted or moved path, uploads before deletes, except where a rename needs the reverse (§8):
 
 | Local | Request | Result |
 |---|---|---|
 | changed | `PUT` with `If-Match: "<base>"` | `200`: set the base |
 | new | `PUT` with `If-None-Match: *` | `201`: set the base |
-| deleted | `DELETE` with `If-Match: "<base>"` | `200` or `404`: drop the base |
+| deleted, or moved (§8) | `DELETE` with `If-Match: "<base>"` | `200` or `404`: drop the base |
 
 - `412` on a PUT: if `current_hash` equals the hash sent, the write already happened (api.md client rule), so set the base. If `current_hash` is `null`, the file was deleted on the server and an edit beats a delete: drop the base and send it again as a create. Otherwise it's a conflict (§6), and the copy is uploaded in the same pass.
 - `412` on a DELETE: someone changed the file, and an edit beats a delete, so download the server's version and set the base, unless a local file has appeared at the path (PI1). If `current_hash` is `null`, the file is already deleted: drop the base.
@@ -103,6 +109,7 @@ A confirmed write whose `seq` is exactly `cursor + 1` moves the cursor to it: th
 
 **Mass deletes** (2026-12-22). A vault that didn't load, or iOS moving files out to iCloud, looks like the user deleting everything, and must not wipe the server (PI6). If more than 20 files are locally deleted in one pass, or every synced file is, all the deletes are held and a dialog lists them: "Delete N files on the server" or "Restore them here". Uploads and downloads carry on.
 
+- A moved file (§8) isn't a delete: it isn't held, and it counts neither towards the 20 nor as one of the synced files (2026-12-22).
 - The check runs before the pull as well as after it, and the hold is saved (§3), because files synced since then would otherwise make the rest look like an ordinary delete. A delete stays held until the user answers or the file is back, and while any delete is held, new ones are held with it.
 - **Delete** covers only the paths that were listed, and lapses for a file that comes back. Every `DELETE` first checks that the file is still missing locally.
 - **Restore** downloads each file's base hash to its path and sets the base, unless a local file has appeared there (PI1). A blob `404` leaves the file for the next pass.
@@ -143,7 +150,18 @@ The **deleted elsewhere** list is one modal. Each file gets "delete here" (Obsid
 
 ## 8. Renames
 
-Obsidian's rename event becomes a push of the new path and a delete of the old one, in the order api.md requires: a create then a delete, except a case-only rename or a file-to-folder change, which deletes first. The two steps aren't atomic. If the second fails it is retried; the worst case is a duplicate the user deletes.
+Obsidian's rename events aren't used (2026-12-22). Every pass compares the local files with their bases, and a rename is one missing path and one new path. That also covers a renamed folder, and renames made while Obsidian was closed or in another app.
+
+**Moved files** (2026-12-22). A missing file whose exact content, its base's hash, is at a new local path was moved, not deleted.
+- Files are matched one for one, so one new empty note can't account for many deleted ones. New files are hashed for this only if their size matches a missing file's.
+- A file renamed and also edited before the same sync counts as a delete and a new file.
+- The match is saved (§3), because a new path stops looking new once it's uploaded. An interrupted move goes on in the next pass, or after a restart, without turning into a mass delete. If the new file is later deleted or edited before the old path is gone, the old path counts as a delete again.
+
+**Order.** Uploads go before deletes, and a moved file's old path is deleted only once the server has its content at the new path. If that upload was refused or failed, the old path stays on the server for a later pass.
+
+The exception is api.md's: a new path that clashes with one being deleted in the same pass (equal without case, or one is a folder of the other) is uploaded after that delete. The old path of a move is then deleted first only if its own new path is one of those waiting. A held delete is never sent early (PI6).
+
+The two steps aren't atomic. If the second fails, the next pass does it. If another device edited the note under its old name, the edit beats the delete and both paths stay: a duplicate the user deletes.
 
 ## 9. Release
 
@@ -165,7 +183,6 @@ Obsidian's rename event becomes a push of the new path and a delete of the old o
 
 **Still to check**, in the ticket that first relies on it:
 - Which event fires when the app returns to the foreground on iOS (#55).
-- Whether renaming a folder fires one rename event per file (#54).
 
 ## 10. Project layout
 
@@ -186,7 +203,7 @@ plugin/test/                Vitest: unit tests on the in-memory vault, integrati
 - **PI3.** At most one sync pass runs at a time.
 - **PI4.** The token is stored only in `app.secretStorage` and is never logged or shown.
 - **PI5.** A base's hash changes only when the server confirms a write, or a download of that hash completes. Refreshing its cached `mtime` and `size` isn't a base change.
-- **PI6.** When more than 20 files, or every synced file, are locally deleted in one pass, no delete is sent to the server until the user confirms it, and only for the files they were shown that are still missing.
+- **PI6.** When more than 20 files, or every synced file, are locally deleted in one pass (moved files aside, §8), no delete is sent to the server until the user confirms it, and only for the files they were shown that are still missing.
 
 ## 12. Milestones
 
@@ -208,10 +225,11 @@ Given / When / Then, against a real `syncd`. Each becomes at least one test, whi
 - **PAT5. Conflict:** given devices A and B both editing `n.md`, after both sync, both hold the same `n.md` (the first push) and the same conflict copy of the other version.
 - **PAT6. Edit beats delete:** given A deletes `n.md` while B edits it, after both sync, both hold B's version.
 - **PAT7. Lost response:** given a create whose `201` was lost, the retry's `412` with a matching `current_hash` is treated as success, with no conflict copy.
-- **PAT8. Renames:** a rename, a case-only rename and a file-to-folder change each arrive on another device as the same rename.
+- **PAT8. Renames:** a rename, a case-only rename and a file-to-folder change each arrive on another device as the same rename, also where the filesystem ignores case.
 - **PAT9. Skipped:** a file over `SYNC_MAX_BYTES` is skipped with a notice, and every other file still syncs.
 - **PAT10. First link:** given different files on device and server, reconciliation applies §7's table and loses no content.
 - **PAT11. Epoch change:** given a server restored with a new epoch, the next pass reconciles instead of trusting the cursor, and no local edit is lost.
 - **PAT12. Deleted elsewhere:** given a local file whose path is tombstoned, first link lists it in the modal and changes nothing until the user answers.
 - **PAT13. Mass delete:** given more than 20 synced files, or all of them, missing locally, a pass deletes nothing on the server, still syncs everything else, and asks. Confirming deletes only the listed files that are still missing; restoring brings them back; closing the dialog keeps the deletes held.
 - **PAT14. New file over a tombstone:** given a device that has finished its first link, a new local file at a path another device deleted is kept and pushed as a create.
+- **PAT15. Big move:** given more than 20 files moved, a pass moves them all on the server and asks nothing, also when it's interrupted and continued by the next pass or after a restart. Real deletes in the same pass are still counted and asked about.

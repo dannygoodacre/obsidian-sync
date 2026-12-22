@@ -1,10 +1,11 @@
 // A whole sync pass, and its push half: send each local create, edit and delete to the server.
 
 import { describeError, type ApiClient, type ApiError, type WriteResult } from '../api';
+import { clashingWith } from './clash';
 import { classify } from './classify';
 import { sha256Hex } from './hash';
 import type { MassDelete } from './mass-delete';
-import { download, pull, type PullDeps } from './pull';
+import { describeClash, download, pull, type PullDeps } from './pull';
 import type { SyncState } from './state';
 
 export interface SyncDeps extends PullDeps {
@@ -50,8 +51,8 @@ const upload: Step = async (deps, path) => {
 			return upload(deps, path);
 		}
 		const done = await download(deps, path, current, stat, true);
-		if (typeof done !== 'object') return null; // edited meanwhile, or changed again on the server
-		return 'error' in done ? done.error : upload(deps, done.copy);
+		if (typeof done === 'object' && 'copy' in done) return upload(deps, done.copy);
+		return typeof done === 'object' && 'error' in done ? done.error : null; // null: edited meanwhile, or changed again on the server
 	}
 	store.state.files.set(path, { hash, mtime: stat.mtime, size: stat.size });
 	passOwnWrite(store.state, res.value);
@@ -59,11 +60,19 @@ const upload: Step = async (deps, path) => {
 	return null;
 };
 
-const remove: Step = async (deps, path) => {
+// `waiting`: new paths the server refuses until a clashing delete is done.
+const remove = async (deps: SyncDeps, path: string, waiting: ReadonlySet<string>): Promise<ApiError | null> => {
 	const { api, vault, store } = deps;
 	const base = store.state.files.get(path);
 	// The file may be back since classify, or since the user confirmed its delete (PI6).
 	if (!base || (await vault.stat(path))) return null;
+	const { movedTo } = base;
+	if (movedTo !== undefined) {
+		if (!(await vault.stat(movedTo))) return null; // gone since classify: no longer a move (PI6)
+		// The old path holds the server's only copy until the new one is confirmed, so an upload that
+		// was refused keeps it, unless that upload can't come first.
+		if (store.state.files.get(movedTo)?.hash !== base.hash && !waiting.has(movedTo)) return null;
+	}
 	const res = await api.delete(path, base.hash);
 	if (!res.ok) return res.error;
 	if (!res.value.written && res.value.current !== null) {
@@ -83,6 +92,7 @@ const restore: Step = async (deps, path) => {
 // Only where no local file is. If one appeared, or the blob is gone, the next pass sorts it out.
 async function fetchTo(deps: SyncDeps, path: string, hash: string): Promise<ApiError | null> {
 	const done = await download(deps, path, hash, null);
+	if (typeof done === 'object' && 'clash' in done) deps.notify(describeClash(path, done.clash));
 	return typeof done === 'object' && 'error' in done ? done.error : null;
 }
 
@@ -98,21 +108,32 @@ async function push(deps: SyncDeps): Promise<void> {
 		const local = await classify(vault, store.state, notify); // again: the pull changed files and bases
 		massDelete.keepOnly(isHeld); // classify has just unheld every file that's back
 
-		const uploads: [Step, string][] = [];
-		const deletes: [Step, string][] = [];
+		const uploads: string[] = [];
+		const deletes: string[] = [];
+		const restores: string[] = [];
 		const held: string[] = [];
 		for (const [path, { status }] of local) {
-			if (status === 'changed' || status === 'new') uploads.push([upload, path]);
+			if (status === 'changed' || status === 'new') uploads.push(path);
 			else if (status !== 'deleted') continue;
-			else if (massDelete.restoring.has(path)) deletes.push([restore, path]);
+			else if (massDelete.restoring.has(path)) restores.push(path);
 			else if (isHeld(path) && !massDelete.confirmed.has(path)) held.push(path);
-			else deletes.push([remove, path]);
+			else deletes.push(path);
 		}
 		massDelete.ask(held);
 
 		// Uploads first: a rename is a create and a delete, and the content must land before the old
-		// path goes.
-		for (const [step, path] of [...uploads, ...deletes]) {
+		// path goes. Only where the server would refuse the new path beside the old one (a case-only
+		// rename, or a file turned into a folder) does that delete go before that upload (PAT8).
+		const late = new Set(uploads.filter(clashingWith(deletes)));
+		const early = new Set(deletes.filter(clashingWith(uploads)));
+		const steps: [Step, string[]][] = [
+			[upload, uploads.filter((p) => !late.has(p))],
+			[(d, p) => remove(d, p, late), [...early]],
+			[upload, [...late]],
+			[(d, p) => remove(d, p, new Set()), deletes.filter((p) => !early.has(p))],
+			[restore, restores],
+		];
+		for (const [step, path] of steps.flatMap(([s, paths]) => paths.map((p): [Step, string] => [s, p]))) {
 			const error = await step(deps, path);
 			if (!error) continue;
 			if (!isAboutOneFile(error)) {

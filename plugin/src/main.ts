@@ -1,4 +1,4 @@
-import { Notice, Plugin, PluginSettingTab, requestUrl, type TFile, type SettingDefinitionItem, type Vault } from 'obsidian';
+import { Notice, Plugin, PluginSettingTab, requestUrl, TFolder, type TFile, type SettingDefinitionItem, type Vault } from 'obsidian';
 import { ApiClient, describeConnection, testConnection, type Transport } from './api';
 import { DataFile } from './data';
 import { MassDeleteModal } from './mass-delete-modal';
@@ -50,6 +50,36 @@ export class ObsidianVault implements SyncVault {
 	// can be recovered. FileManager.trashFile follows the user's setting, which may delete for good.
 	moveToTrash(path: string): Promise<void> {
 		return this.vault.adapter.trashLocal(this.file(path).path);
+	}
+
+	async occupant(path: string): Promise<{ path: string; folder: boolean } | null> {
+		const known = this.vault.getAbstractFileByPath(path);
+		if (known) return { path, folder: known instanceof TFolder };
+		const stat = await this.vault.adapter.stat(path);
+		if (!stat) return null;
+		// There, but not in the index under this name: the filesystem ignores case.
+		const lower = path.toLowerCase();
+		const real = this.vault.getAllLoadedFiles().find((f) => f.path.toLowerCase() === lower);
+		return { path: real?.path ?? path, folder: stat.type === 'folder' };
+	}
+
+	// To .trash, not adapter.rmdir(path, false): Obsidian 1.15.1 ignores that false on mobile, so a
+	// file added after the check would be deleted for good, and on desktop it refuses every folder.
+	async trashEmptyFolder(path: string): Promise<string | null> {
+		const file = await this.firstFile(path);
+		if (file === null) await this.vault.adapter.trashLocal(path);
+		return file;
+	}
+
+	// Asks the disk, because the index leaves out hidden files.
+	private async firstFile(folder: string): Promise<string | null> {
+		const { files, folders } = await this.vault.adapter.list(folder);
+		if (files[0] !== undefined) return files[0];
+		for (const f of folders) {
+			const file = await this.firstFile(f);
+			if (file !== null) return file;
+		}
+		return null;
 	}
 
 	private file(path: string): TFile {

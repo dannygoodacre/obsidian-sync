@@ -50,4 +50,12 @@ export class NfcVault implements Vault {
 		await this.local.moveToTrash(this.name(path));
 		this.real.delete(path);
 	}
+
+	occupant(path: string): Promise<{ path: string; folder: boolean } | null> {
+		return this.local.occupant(path);
+	}
+
+	trashEmptyFolder(path: string): Promise<string | null> {
+		return this.local.trashEmptyFolder(path);
+	}
 }

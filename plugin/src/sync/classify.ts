@@ -11,12 +11,12 @@ const MAX_DELETES = 20;
 export interface Classified {
 	status: LocalStatus;
 	stat: FileStat | null; // null when deleted
-	hash: string | null; // the current hash when known: always for unchanged and changed
+	hash: string | null; // the current hash when known: always for unchanged and changed, sometimes for new
 }
 
 // Changed: the current hash differs from the base. New: no base. Deleted: a base but no file.
-// Updates `state` in place (touched files' stat, Unicode collisions, held deletes); the pass's
-// flush saves it.
+// Updates `state` in place (touched files' stat, Unicode collisions, moves, held deletes); the
+// pass's flush saves it.
 export async function classify(
 	vault: NfcVault,
 	state: SyncState,
@@ -32,6 +32,7 @@ export async function classify(
 			continue;
 		}
 		delete base.held; // it's back, so there is no delete to hold
+		delete base.movedTo;
 		if (stat.mtime === base.mtime && stat.size === base.size) {
 			// shortcut: an edit that keeps both mtime and size reads as unchanged until the file next
 			// changes, upgrade to re-hashing every file if that's ever seen in practice.
@@ -53,17 +54,47 @@ export async function classify(
 		notify(`Syncd: skipped ${names.join(', ')}: the names differ only in Unicode form. Rename all but one to sync it.`);
 	}
 
-	const deleted: Base[] = [];
+	const missing: Base[] = [];
 	for (const [path, base] of state.files) {
 		// A colliding path isn't deleted: its files are still there, just not synced (PI1).
 		if (out.has(path) || vault.collisions.has(path)) continue;
 		out.set(path, { status: 'deleted', stat: null, hash: null });
-		deleted.push(base);
+		missing.push(base);
 	}
+	await findMoves(vault, out, missing);
+	const deleted = missing.filter((b) => b.movedTo === undefined);
+	const synced = state.files.size - (missing.length - deleted.length); // a moved file counts on neither side
 	// PI6: a vault that didn't load looks like this too, and must not wipe the server. Marked here
 	// because the pull and the uploads add bases, after which "every file" may no longer be true.
-	if (deleted.length > MAX_DELETES || deleted.length === state.files.size || deleted.some((b) => b.held)) {
+	if (deleted.length > MAX_DELETES || deleted.length === synced || deleted.some((b) => b.held)) {
 		for (const base of deleted) base.held = true;
 	}
 	return out;
+}
+
+// Marks each missing file whose exact content is at a new path as moved there. One new file accounts
+// for one missing file, so a new empty note can't explain away many deleted ones (PI6).
+async function findMoves(vault: NfcVault, out: Map<string, Classified>, missing: Base[]): Promise<void> {
+	for (const base of missing) {
+		if (base.movedTo === undefined) continue;
+		const target = out.get(base.movedTo);
+		// Checked each time: if that file is gone or edited too, this is a delete like any other. One
+		// that's still new is matched again below.
+		if (!target || target.status === 'new' || target.hash !== base.hash) delete base.movedTo;
+	}
+
+	const unexplained = missing.filter((b) => b.movedTo === undefined);
+	const sizes = new Set(unexplained.map((b) => b.size)); // so only files that could match are read
+	const found = new Map<string, string[]>();
+	for (const [path, file] of out) {
+		if (file.status !== 'new' || !file.stat || !sizes.has(file.stat.size)) continue;
+		file.hash = await sha256Hex(await vault.read(path));
+		found.set(file.hash, [...(found.get(file.hash) ?? []), path]);
+	}
+	for (const base of unexplained) {
+		const path = found.get(base.hash)?.shift();
+		if (path === undefined) continue;
+		base.movedTo = path;
+		delete base.held; // it's no longer a delete, so there is nothing to ask
+	}
 }
