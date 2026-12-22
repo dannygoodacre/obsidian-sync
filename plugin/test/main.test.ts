@@ -1,0 +1,215 @@
+import { afterEach, beforeEach, expect, test, vi } from 'vitest';
+import { sha256Hex } from '../src/sync/hash';
+import { bytes } from './memory-vault';
+
+// main.ts's wiring, on stand-ins for the parts of Obsidian it uses: which events and timers start a
+// pass, and what the user sees.
+
+const shown = vi.hoisted(() => ({ notices: [] as string[], dialog: [] as string[] }));
+
+vi.mock('obsidian', () => {
+	class Component {
+		private cleanups: (() => void)[] = [];
+		constructor(readonly app: unknown) {}
+		addSettingTab() {}
+		commands = new Map<string, () => void>();
+		addCommand(c: { id: string; callback: () => void }) { this.commands.set(c.id, c.callback); }
+		registerEvent(off: () => void) { this.cleanups.push(off); }
+		registerInterval(id: number) { this.cleanups.push(() => window.clearInterval(id)); }
+		registerDomEvent(el: EventTarget, type: string, fn: () => void) {
+			el.addEventListener(type, fn);
+			this.cleanups.push(() => el.removeEventListener(type, fn));
+		}
+		saved: unknown = { serverUrl: 'https://syncd.test', deviceName: 'phone', tokenSecret: 's' };
+		saves = 0;
+		loadData() { return Promise.resolve(this.saved); }
+		saveData(d: unknown) { this.saves++; this.saved = structuredClone(d); return Promise.resolve(); }
+		onunload() {}
+		unload() { this.onunload(); for (const f of this.cleanups) f(); }
+	}
+	class Modal {
+		contentEl = { createEl: (_: string, o?: { text: string }) => { if (o) shown.dialog.push(o.text); return this.contentEl; }, empty: () => undefined };
+		setTitle(t: string) { shown.dialog.push(t); }
+		onOpen() {}
+		open() { this.onOpen(); }
+	}
+	const stub = () => class {};
+	return { Modal, Plugin: Component, Notice: class { constructor(m: string) { shown.notices.push(m); } }, PluginSettingTab: stub(), Setting: stub(), TFolder: stub(), requestUrl: (r: { url: string }) => request(r) };
+});
+
+const { default: SyncdPlugin } = await import('../src/main');
+
+let request: (r: { url: string }) => Promise<{ status: number; arrayBuffer: ArrayBuffer }>;
+let listings: number; // one per pass: an empty or short listing has one page
+let changes: unknown[]; // what the server lists, each once
+let doc: EventTarget & { visibilityState: string };
+
+const json = (body: unknown, status = 200) => ({ status, arrayBuffer: bytes(JSON.stringify(body)) });
+
+beforeEach(() => {
+	vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval'] });
+	vi.stubGlobal('window', globalThis);
+	doc = Object.assign(new EventTarget(), { visibilityState: 'visible' });
+	vi.stubGlobal('document', doc);
+	shown.notices.length = 0;
+	shown.dialog.length = 0;
+	listings = 0;
+	changes = [];
+	request = (r) => {
+		if (r.url.includes('/v1/blobs/')) return Promise.resolve({ status: 200, arrayBuffer: bytes('theirs') });
+		listings++;
+		const since = Number(new URL(r.url).searchParams.get('since'));
+		const page = since === 0 ? changes : [];
+		return Promise.resolve(json({ changes: page, next: since === 0 ? page.length : since, more: false, epoch: 'a'.repeat(32) }));
+	};
+});
+
+afterEach(() => {
+	vi.useRealTimers();
+	vi.unstubAllGlobals();
+});
+
+type Listener = (file: { path: string }) => void;
+
+// Obsidian's vault, which raises an event for every write, the plugin's own included.
+function fakeApp() {
+	const files = new Map<string, { path: string; stat: { mtime: number; size: number }; data: ArrayBuffer }>();
+	const listeners = new Map<string, Set<Listener>>();
+	const raise = (event: string, path: string) => { for (const f of listeners.get(event) ?? []) f({ path }); };
+	let ready: () => void = () => undefined;
+	const app = {
+		secretStorage: { getSecret: () => 'token' as string | null },
+		workspace: { onLayoutReady: (f: () => void) => { ready = f; } },
+		vault: {
+			getFiles: () => [...files.values()],
+			getFileByPath: (p: string) => files.get(p) ?? null,
+			getAbstractFileByPath: (p: string) => files.get(p) ?? null,
+			getAllLoadedFiles: () => [...files.values()],
+			readBinary: (f: { data: ArrayBuffer }) => Promise.resolve(f.data),
+			createBinary: (path: string, data: ArrayBuffer) => {
+				files.set(path, { path, stat: { mtime: 1, size: data.byteLength }, data });
+				raise('create', path);
+				return Promise.resolve();
+			},
+			on: (event: string, f: Listener) => {
+				const all = listeners.get(event) ?? new Set();
+				listeners.set(event, all.add(f));
+				return () => all.delete(f);
+			},
+			adapter: { stat: () => Promise.resolve(null) },
+		},
+	};
+	return { app, raise, ready: () => ready(), listening: () => [...listeners.values()].some((s) => s.size > 0) };
+}
+
+async function start() {
+	const fake = fakeApp();
+	const plugin = new (SyncdPlugin as unknown as new (app: unknown) => InstanceType<typeof SyncdPlugin> & { commands: Map<string, () => void>; saves: number; unload(): void })(fake.app);
+	await plugin.onload();
+	return { ...fake, plugin };
+}
+
+// Lets a running pass finish: real time, since hashing and requests don't run on the fake timers.
+async function settled(plugin: InstanceType<typeof SyncdPlugin>) {
+	while ((plugin.passes as unknown as { running: unknown }).running) await new Promise((r) => setImmediate(r));
+}
+
+test('passes run on load, every 60 s, on returning to the foreground and 2 s after a local event', async () => {
+	const { plugin, raise, ready, listening } = await start();
+	expect(listening()).toBe(false); // Obsidian raises create for every file until the layout is ready
+	expect(listings).toBe(0);
+	ready();
+	await settled(plugin);
+	expect(listings).toBe(1);
+
+	const advance = async (ms: number) => {
+		vi.advanceTimersByTime(ms);
+		await settled(plugin);
+		return listings;
+	};
+	expect(await advance(59_999)).toBe(1);
+	expect(await advance(1)).toBe(2);
+	expect(await advance(60_000)).toBe(3);
+
+	doc.visibilityState = 'hidden';
+	doc.dispatchEvent(new Event('visibilitychange'));
+	expect(await advance(0)).toBe(3);
+	doc.visibilityState = 'visible';
+	doc.dispatchEvent(new Event('visibilitychange'));
+	expect(await advance(0)).toBe(4);
+
+	for (const event of ['create', 'modify', 'delete', 'rename']) {
+		const before = listings;
+		raise(event, 'n.md');
+		expect(await advance(1999), event).toBe(before);
+		expect(await advance(1), event).toBe(before + 1);
+	}
+	expect(plugin.saves).toBe(1); // idle passes don't rewrite data.json
+});
+
+test('a download by the plugin causes one more pass, not an endless run of them', async () => {
+	const { plugin, ready } = await start();
+	changes = [{ path: 'n.md', hash: await sha256Hex(bytes('theirs')), seq: 1 }];
+	ready();
+	await settled(plugin);
+	for (let i = 0; i < 10; i++) {
+		vi.advanceTimersByTime(5000);
+		await settled(plugin);
+	}
+	expect(plugin.state.state.files.has('n.md')).toBe(true);
+	expect(listings).toBe(2);
+});
+
+test('unloading stops every trigger', async () => {
+	const { plugin, raise, ready, listening } = await start();
+	ready();
+	await settled(plugin);
+	raise('modify', 'n.md');
+	plugin.unload();
+	doc.dispatchEvent(new Event('visibilitychange'));
+	vi.advanceTimersByTime(120_000);
+	await settled(plugin);
+	expect(listings).toBe(1);
+	expect(listening()).toBe(false);
+	expect(vi.getTimerCount()).toBe(0);
+});
+
+test('"Show sync status" shows the last success, the problem and the skipped files in plain words', async () => {
+	const { app, plugin, ready } = await start();
+	const show = () => {
+		shown.dialog.length = 0;
+		plugin.commands.get('show-sync-status')?.();
+		return shown.dialog.slice(1);
+	};
+	expect(show()).toEqual(['Last successful sync: none since Obsidian was opened', 'No problems.', 'No skipped files.']);
+
+	ready();
+	await settled(plugin);
+	const success = `Last successful sync: ${plugin.passes.lastSuccess?.toLocaleString()}`;
+	expect(show()).toEqual([success, 'No problems.', 'No skipped files.']);
+
+	request = () => Promise.reject(new Error('offline'));
+	vi.advanceTimersByTime(60_000);
+	await settled(plugin);
+	plugin.state.state.skipped.set('big.bin', { reason: 'too_large' });
+	expect(show()).toEqual([
+		success, 'Current problem:', 'sync failed: server unreachable (offline).',
+		'Skipped files, which are not synced:', "big.bin: it's larger than the server accepts.",
+	]);
+
+	app.secretStorage.getSecret = () => null; // passes don't start, so none of them can say why
+	expect(show()).toContain('Set a valid server URL, device name and token first.');
+});
+
+test('"Sync now" shows a problem again that automatic passes keep quiet about', async () => {
+	const { plugin, ready } = await start();
+	request = () => Promise.reject(new Error('offline'));
+	ready();
+	await settled(plugin);
+	vi.advanceTimersByTime(60_000);
+	await settled(plugin);
+	expect(shown.notices).toHaveLength(1);
+	plugin.commands.get('sync-now')?.();
+	await settled(plugin);
+	expect(shown.notices).toHaveLength(2);
+});

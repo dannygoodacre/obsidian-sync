@@ -45,13 +45,13 @@ Sync doesn't start until all three are set. A **Test connection** button calls `
 
 ## 3. Local state
 
-One object under `sync` in `data.json`, beside the settings, saved with `saveData` at most every 5 s and at the end of each sync pass. Saving either part keeps the other. A `sync` part with the wrong shape is replaced by an empty state with one notice, so the next pass treats it as a first link (§7):
+One object under `sync` in `data.json`, beside the settings, saved with `saveData` at most every 5 s and at the end of each sync pass, unless nothing has changed since the last save (2026-12-22). Saving either part keeps the other. A `sync` part with the wrong shape is replaced by an empty state with one notice, so the next pass treats it as a first link (§7):
 
 - `epoch`: the server epoch the cursor belongs to.
 - `cursor`: the `seq` up to which every server change is applied here (PI2).
 - `linked`: `true` once this device has fully caught up with the server at least once, meaning a pull has applied every page of changes (2026-12-22). Until then the device is in its first link, and a local file that the server lists as deleted may be an old copy rather than a new note, so it waits for the user (§7). A saved `epoch` doesn't prove the first link finished, because it's saved with the first page. State from 0.3.1 or earlier has no `linked`, so it counts as unfinished until the next complete pull.
 - `files`: for each synced path, the **base**: the hash both sides last agreed on, plus the local `mtime` and `size` when that hash was last seen. The `mtime` and `size` are only a cache for skipping re-hashes: a file whose `mtime` or `size` differs is re-hashed, and if the hash still matches they are refreshed. That isn't a base change. A base can also be marked as held: its file is missing locally and the delete waits for the user (PI6). Or it can be marked as moved, with the new path (`movedTo`, 2026-12-22): its file is missing locally, but one with exactly the base's hash is at that path (§8). Every pass checks the mark again and drops it once that file is gone or its content differs; it goes with the base when the old path is deleted on the server.
-- `skipped`: paths left out of sync and why (`too_large`, `case_collision`, `path_conflict`, `unicode_collision`).
+- `skipped`: paths left out of sync and why (`too_large`, `case_collision`, `path_conflict`, `unicode_collision`). For the three the server decides, also the local file's `mtime` and `size` when it was refused (2026-12-22), so a change is noticed even if it was made while Obsidian was closed. An entry without them, as 0.5.0 and earlier saved it (just the reason), is valid and is sent again in the next pass.
 
 Paths are matched in NFC, as the server stores them: every path the engine sees and every key in `files` and `skipped` is the NFC form (`String.prototype.normalize('NFC')`). Local files keep their names: reads and writes of an NFC path go to the local file whose NFC form matches, and a path with no local file is created under its NFC name. If two local files have the same NFC form, the engine sees neither, the NFC path goes in `skipped` as `unicode_collision`, and one notice names both files.
 
@@ -61,9 +61,25 @@ A file is **locally changed** if its current hash differs from its base, **new**
 
 - A local create, modify, delete or rename schedules a push of that path 2 s after the last event for it.
 - A full pass runs every 60 s while Obsidian is open, when the plugin loads, and when the app returns to the foreground.
-- Only one pass runs at a time (PI3). A trigger during a pass runs one more pass after it.
+- Only one pass runs at a time (PI3). A trigger during a pass runs one more pass after it. If "Sync now" is one of those triggers, that pass counts as "Sync now" (2026-12-22).
+
+"Schedules a push of that path" means a normal full pass, pull then push, since every pass pulls first. The 2 s timer is per path (2026-12-22).
+
+Returning to the foreground is `visibilitychange` on `document` with the state `visible` (2026-12-22). Obsidian 1.16.2's own mobile code listens to it.
+
+Vault events count only once the layout is ready, because Obsidian raises `create` for every file while it loads. The plugin's own writes raise events too, so a pass that changes local files is followed by one more.
 
 Mobile plugins run only while Obsidian is open; there is no background sync.
+
+**Notices** (2026-12-22). A problem is anything that keeps a pass from finishing, or that leaves a file for the next pass: the server can't be reached, a `401`, a `5xx`, names that clash, a blocked change, a changed epoch, an error in the plugin.
+- Each problem is shown once. An automatic pass that hits the same problem as the pass before stays quiet, until the problem changes or a pass succeeds. An unreachable server is one problem, whatever the network error says.
+- "Sync now" always shows it.
+- One-off news, such as a conflict copy being made, is always shown.
+
+**Status** (2026-12-22). The command "Show sync status" opens a dialog, the same on desktop and mobile, with the last successful sync, the current problem if any, and the skipped files with the reason in plain words.
+- A sync is successful if it got to the end with no problem. Skipped files don't count against it.
+- The time isn't saved, because that would rewrite `data.json` on every idle pass. After a restart it reads "none since Obsidian was opened" until a pass succeeds.
+- While the settings are incomplete, that is the problem shown.
 
 ## 5. A sync pass
 
@@ -100,7 +116,7 @@ If a blob is `404`, the file changed again after the listing; end the pass witho
 
 - `412` on a PUT: if `current_hash` equals the hash sent, the write already happened (api.md client rule), so set the base. If `current_hash` is `null`, the file was deleted on the server and an edit beats a delete: drop the base and send it again as a create. Otherwise it's a conflict (§6), and the copy is uploaded in the same pass.
 - `412` on a DELETE: someone changed the file, and an edit beats a delete, so download the server's version and set the base, unless a local file has appeared at the path (PI1). If `current_hash` is `null`, the file is already deleted: drop the base.
-- `409 case_collision` or `path_conflict`, or `413 too_large`: add to `skipped`, show one notice naming the file, and carry on. A skipped path is retried when it next changes locally. A `unicode_collision` is found when listing local files, not by the server, and is dropped from `skipped` once only one local file has that NFC form.
+- `409 case_collision` or `path_conflict`, or `413 too_large`: add to `skipped`, show one notice naming the file, and carry on. Automatic passes leave a skipped path alone until it next changes locally. If it's then refused for the same reason, there is no second notice. "Sync now" sends every skipped path again and shows a notice for each one still refused (2026-12-22). A path also goes up again if what it clashes with is being deleted in the same pass, for example once a mass delete is confirmed. It leaves `skipped` when it's uploaded, or when there is nothing left to send: its local file is gone or matches its base. A `unicode_collision` is found when listing local files, not by the server, and is dropped from `skipped` once only one local file has that NFC form.
 - A `401`, a network error, a `5xx` or an unreadable response ends the push with one notice, and the remaining paths stay queued for the next pass. Any other `4xx` is about one file: show a notice naming it and carry on.
 
 The base changes only after the server confirms a write or a download completes (PI5). An upload reads the file once and sends the bytes it hashed. The base gets that hash and the `mtime` and `size` from before the read, so an edit during the upload is seen as a change in the next pass.
@@ -181,8 +197,8 @@ The two steps aren't atomic. If the second fails, the next pass does it. If anot
 - Changes made on the server arrived by the startup pass on Linux and by "Sync now" on iOS. On Linux, the file deleted on the server was intact in the vault's `.trash`.
 - With a local edit to a file that had also changed on the server, iOS applied the change before it, then stopped without requesting the server's version. Once the edit was undone, the next pass applied that file and the one after it (PI1, PI2).
 
-**Still to check**, in the ticket that first relies on it:
-- Which event fires when the app returns to the foreground on iOS (#55).
+**Still to check** on the iPhone, with the next release:
+- That `visibilitychange` fires when the app returns to the foreground on iOS, and starts a pass (#55). It was chosen from Obsidian's own code (§4) and hasn't been tried on a device.
 
 ## 10. Project layout
 
@@ -190,7 +206,8 @@ The two steps aren't atomic. If the second fails, the next pass does it. If anot
 plugin/manifest.json        Obsidian manifest; version bumped by release-please
 plugin/src/main.ts          Plugin entry: settings tab, triggers, Obsidian Vault adapter
 plugin/src/mass-delete-modal.ts  The mass-delete dialog
-plugin/src/sync/            Engine: pull, push, conflicts, reconciliation (no Obsidian imports)
+plugin/src/sync-status-modal.ts  The "Show sync status" dialog
+plugin/src/sync/            Engine: passes, pull, push, conflicts, reconciliation (no Obsidian imports)
 plugin/src/api.ts           Typed client for api.md over requestUrl
 plugin/src/settings.ts      Settings in data.json; reads the token from app.secretStorage (no Obsidian imports)
 plugin/test/                Vitest: unit tests on the in-memory vault, integration tests against syncd

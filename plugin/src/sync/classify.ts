@@ -11,7 +11,7 @@ const MAX_DELETES = 20;
 export interface Classified {
 	status: LocalStatus;
 	stat: FileStat | null; // null when deleted
-	hash: string | null; // the current hash when known: always for unchanged and changed, sometimes for new
+	hash: string | null; // the current hash when known: always for unchanged, sometimes for new, and for changed unless skipped
 }
 
 // Changed: the current hash differs from the base. New: no base. Deleted: a base but no file.
@@ -39,18 +39,27 @@ export async function classify(
 			out.set(path, { status: 'unchanged', stat, hash: base.hash });
 			continue;
 		}
+		const skip = state.skipped.get(path);
+		if (skip?.mtime === stat.mtime && skip.size === stat.size) {
+			// Refused as it is now, so known to differ from the base. It may be huge: not read every minute.
+			out.set(path, { status: 'changed', stat, hash: null });
+			continue;
+		}
 		const hash = await sha256Hex(await vault.read(path));
 		// Only touched: remember the new stat so it isn't hashed again. The hash stays (PI5).
 		if (hash === base.hash) state.files.set(path, { hash, mtime: stat.mtime, size: stat.size });
 		out.set(path, { status: hash === base.hash ? 'unchanged' : 'changed', stat, hash });
 	}
 
-	for (const [path, reason] of state.skipped) {
-		if (reason === 'unicode_collision' && !vault.collisions.has(path)) state.skipped.delete(path);
+	for (const [path, { reason }] of state.skipped) {
+		const status = out.get(path)?.status;
+		// One the server refused is dropped once there is nothing to send: the file is gone, or matches its base.
+		const still = reason === 'unicode_collision' ? vault.collisions.has(path) : status === 'new' || status === 'changed';
+		if (!still) state.skipped.delete(path);
 	}
 	for (const [path, names] of vault.collisions) {
-		if (state.skipped.get(path) === 'unicode_collision') continue; // one notice per path
-		state.skipped.set(path, 'unicode_collision');
+		if (state.skipped.get(path)?.reason === 'unicode_collision') continue; // one notice per path
+		state.skipped.set(path, { reason: 'unicode_collision' });
 		notify(`Syncd: skipped ${names.join(', ')}: the names differ only in Unicode form. Rename all but one to sync it.`);
 	}
 

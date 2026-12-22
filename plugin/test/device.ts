@@ -5,6 +5,7 @@ import { ApiClient, type Transport } from '../src/api';
 import { DataFile } from '../src/data';
 import { MassDelete, type Answer } from '../src/sync/mass-delete';
 import { NfcVault } from '../src/sync/nfc';
+import { Passes, type Run } from '../src/sync/passes';
 import { syncPass } from '../src/sync/push';
 import { StateStore, parseState } from '../src/sync/state';
 import { MemoryVault } from './memory-vault';
@@ -41,8 +42,14 @@ export function deviceOn(syncd: Syncd, local = new MemoryVault(), name = 'phone'
 			Object.assign(dev, start());
 			await dev.store.load();
 		},
-		pass: (transport: Transport = fetchTransport(origin, syncd.url), limit?: number) =>
+		transport: fetchTransport(origin, syncd.url), // what `passes` uses
+		// As the plugin runs them, with each problem noticed once; `pass` notices every one.
+		passes: new Passes((run): Promise<boolean> => dev.pass(dev.transport, undefined, run), (m) => notices.push(m)),
+		pass: (transport: Transport = fetchTransport(origin, syncd.url), limit?: number, run: Partial<Run> = {}): Promise<boolean> =>
 			syncPass({
+				manual: false,
+				problem: (m) => notices.push(m),
+				...run,
 				api: new ApiClient(transport, { serverUrl: origin, deviceName: name, token: syncd.token }),
 				vault: new NfcVault(local),
 				store: dev.store,
