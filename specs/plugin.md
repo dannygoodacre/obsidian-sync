@@ -49,7 +49,7 @@ One object under `sync` in `data.json`, beside the settings, saved with `saveDat
 
 - `epoch`: the server epoch the cursor belongs to.
 - `cursor`: the `seq` up to which every server change is applied here (PI2).
-- `linked`: `true` once a pull has applied the whole listing, which ends the first link (2026-12-22). The epoch can't show this, because it's saved partway through a first link. If it's missing, as in a state saved before it existed, the first link counts as unfinished until a pull completes.
+- `linked`: `true` once this device has fully caught up with the server at least once, meaning a pull has applied every page of changes (2026-12-22). Until then the device is in its first link, and a local file that the server lists as deleted may be an old copy rather than a new note, so it waits for the user (§7). A saved `epoch` doesn't prove the first link finished, because it's saved with the first page. State from 0.3.1 or earlier has no `linked`, so it counts as unfinished until the next complete pull.
 - `files`: for each synced path, the **base**: the hash both sides last agreed on, plus the local `mtime` and `size` when that hash was last seen. The `mtime` and `size` are only a cache for skipping re-hashes: a file whose `mtime` or `size` differs is re-hashed, and if the hash still matches they are refreshed. That isn't a base change. A base can also be marked as held: its file is missing locally and the delete waits for the user (PI6).
 - `skipped`: paths left out of sync and why (`too_large`, `case_collision`, `path_conflict`, `unicode_collision`).
 
