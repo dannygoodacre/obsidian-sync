@@ -13,6 +13,10 @@ export interface Base {
 	// This file is missing locally and its delete waits for the user (PI6). Saved, because the next
 	// pass or a restart may no longer see a mass delete once other files have synced.
 	held?: true;
+	// This file is missing locally because it was moved: a file with exactly this content is at that
+	// path, so its delete doesn't count towards a mass delete (PI6). Saved, because once the new path
+	// is uploaded it no longer looks new, and an interrupted move would turn into deletes (PAT15).
+	movedTo?: string;
 }
 
 export type SkipReason = 'too_large' | 'case_collision' | 'path_conflict' | 'unicode_collision';
@@ -41,7 +45,8 @@ function isBase(v: unknown): v is Base {
 		HASH.test(v.hash) &&
 		Number.isFinite(v.mtime) &&
 		isSeq(v.size) &&
-		(v.held === undefined || v.held === true)
+		(v.held === undefined || v.held === true) &&
+		(v.movedTo === undefined || typeof v.movedTo === 'string')
 	);
 }
 

@@ -132,6 +132,21 @@ test('a touched file is hashed once, then not again', async () => {
 	expect(vault.reads).toBe(1);
 });
 
+// Hashing every new file on each pass would read a whole imported vault twice.
+test('a new file is read only if its size matches a missing file\'s', async () => {
+	const vault = new MemoryVault();
+	await vault.write('old.md', bytes('hello'));
+	const state = stateWith(new Map([['old.md', await based(vault, 'old.md')]]));
+	await vault.write('longer.md', bytes('hello, world'));
+	await run(vault, state);
+	expect(vault.reads).toBe(0); // nothing is missing
+
+	vault.rename('old.md', 'new.md');
+	await run(vault, state);
+	expect(vault.reads).toBe(1);
+	expect(state.files.get('old.md')?.movedTo).toBe('new.md');
+});
+
 const nfc = 'caf\u00e9.md';
 const nfd = 'cafe\u0301.md';
 
@@ -183,7 +198,7 @@ test('state round-trips through data.json beside the settings', async () => {
 	a.state.state.epoch = epoch;
 	a.state.state.cursor = 7;
 	a.state.state.linked = true;
-	a.state.state.files.set('__proto__', { hash: 'a'.repeat(64), mtime: 1.5, size: 3 });
+	a.state.state.files.set('__proto__', { hash: 'a'.repeat(64), mtime: 1.5, size: 3, movedTo: 'b/n.md' });
 	a.state.state.skipped.set('big.bin', 'too_large');
 	await a.state.flush();
 
@@ -228,6 +243,7 @@ test('a corrupt or wrongly shaped sync part falls back to an empty state with on
 		{ ...good, files: [] },
 		{ ...good, files: { 'n.md': { hash: 'A'.repeat(64), mtime: 1, size: 1 } } },
 		{ ...good, files: { 'n.md': { hash: 'a'.repeat(64), mtime: '1', size: 1 } } },
+		{ ...good, files: { 'n.md': { hash: 'a'.repeat(64), mtime: 1, size: 1, movedTo: 7 } } },
 		{ ...good, skipped: { 'n.md': 'whatever' } },
 	];
 	for (const sync of bad) {

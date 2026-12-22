@@ -1,6 +1,7 @@
 // The pull half of a sync pass: page through /v1/changes and apply each change to the vault.
 
 import { describeError, type ApiClient, type ApiError, type Change } from '../api';
+import { clearWay } from './clash';
 import { classify, type Classified } from './classify';
 import { saveCopy } from './conflict';
 import { sha256Hex } from './hash';
@@ -20,8 +21,14 @@ export interface PullDeps {
 const sameStat = (a: FileStat | null, b: FileStat | null): boolean =>
 	a === b || (a !== null && b !== null && a.mtime === b.mtime && a.size === b.size);
 
-// `copy`: applied, with this device's version saved under that path first.
-type Applied = 'applied' | 'blocked' | 'blob_gone' | { copy: string } | { error: ApiError };
+// `copy`: applied, with this device's version saved under that path first. `clash`: not applied,
+// because of the local file at that path.
+type Applied = 'applied' | 'blocked' | 'blob_gone' | { copy: string } | { clash: string } | { error: ApiError };
+
+// shortcut: a clash stops the pull, and so the push, until the user renames a file, upgrade to
+// saving one of the two under a conflict copy's name if that's ever seen in practice.
+export const describeClash = (path: string, clash: string): string =>
+	`Syncd: ${path} is waiting: it can't be saved on this device next to ${clash}. Rename or move ${clash}, then sync again.`;
 
 // Downloads a blob to a path and sets its base. `expected` is the local file's stat as last seen
 // (null: no file). It's compared after the download, however long that took, so a file edited or
@@ -38,6 +45,11 @@ export async function download(
 	const got = await api.blob(hash);
 	if (!got.ok) return { error: got.error };
 	if (got.value === null) return 'blob_gone';
+	if (!expected) {
+		const clash = await clearWay(vault, path);
+		// If the file is there now it was created meanwhile, which the next line catches.
+		if (clash !== null && !(await vault.stat(path))) return { clash };
+	}
 	if (!sameStat(await vault.stat(path), expected)) return 'blocked';
 	let copy: string | null = null;
 	if (conflict) {
@@ -141,9 +153,10 @@ export async function pull(deps: PullDeps): Promise<boolean> {
 				}
 				// The listing moved on: the next pass sees the newer change, so keep the cursor (PI2).
 				if (done === 'blob_gone') return false;
-				if (done === 'blocked') {
+				const clash = typeof done === 'object' && 'clash' in done ? done.clash : null;
+				if (done === 'blocked' || clash !== null) {
 					if (last !== null) state.cursor = last; // every change up to `last` is applied (PI2)
-					notify(describeBlocked(change, deps));
+					notify(clash === null ? describeBlocked(change, deps) : describeClash(change.path, clash));
 					return false;
 				}
 				last = change.seq;
