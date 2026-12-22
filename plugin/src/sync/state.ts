@@ -10,6 +10,9 @@ export interface Base {
 	// re-hashes, so refreshing them isn't a base change (PI5 covers the hash).
 	mtime: number;
 	size: number;
+	// This file is missing locally and its delete waits for the user (PI6). Saved, because the next
+	// pass or a restart may no longer see a mass delete once other files have synced.
+	held?: true;
 }
 
 export type SkipReason = 'too_large' | 'case_collision' | 'path_conflict' | 'unicode_collision';
@@ -28,7 +31,14 @@ export function emptyState(): SyncState {
 }
 
 function isBase(v: unknown): v is Base {
-	return isRecord(v) && typeof v.hash === 'string' && HASH.test(v.hash) && Number.isFinite(v.mtime) && isSeq(v.size);
+	return (
+		isRecord(v) &&
+		typeof v.hash === 'string' &&
+		HASH.test(v.hash) &&
+		Number.isFinite(v.mtime) &&
+		isSeq(v.size) &&
+		(v.held === undefined || v.held === true)
+	);
 }
 
 function isSkipReason(v: unknown): v is SkipReason {

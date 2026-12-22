@@ -1,0 +1,119 @@
+// A whole sync pass, and its push half: send each local create, edit and delete to the server.
+
+import { describeError, type ApiClient, type ApiError, type WriteResult } from '../api';
+import { classify } from './classify';
+import { sha256Hex } from './hash';
+import type { MassDelete } from './mass-delete';
+import { download, pull, type PullDeps } from './pull';
+import type { SyncState } from './state';
+
+export interface SyncDeps extends PullDeps {
+	api: Pick<ApiClient, 'changes' | 'blob' | 'put' | 'delete'>;
+	massDelete: MassDelete;
+}
+
+// Pull before push, and no push after a pull that stopped early: the bases may be behind the
+// server's files, or belong to another history.
+export async function syncPass(deps: SyncDeps): Promise<void> {
+	if (await pull(deps)) await push(deps);
+}
+
+// Each step handles one path and changes its base only once the server confirms (PI5). Returning
+// null means done, or left as it is for the next pass.
+type Step = (deps: SyncDeps, path: string) => Promise<ApiError | null>;
+
+// The server numbers writes without gaps, so a write numbered right after the cursor has no unseen
+// change before it and the cursor can pass it (PI2). Otherwise this device's own delete would come
+// back in the next pull and block a file created again at that path.
+function passOwnWrite(state: SyncState, res: WriteResult): void {
+	if (res.written && res.seq === state.cursor + 1) state.cursor = res.seq;
+}
+
+const upload: Step = async ({ api, vault, store, notify }, path) => {
+	// Before the read: an edit from here on gives another stat, so the next pass sees it as changed.
+	const stat = await vault.stat(path);
+	if (!stat) return null; // deleted since classify
+	const data = await vault.read(path);
+	const hash = await sha256Hex(data);
+	const res = await api.put(path, data, hash, store.state.files.get(path)?.hash ?? null);
+	if (!res.ok) return res.error;
+	// A 412 whose current hash is the one sent means an earlier attempt landed (api.md client rule).
+	if (!res.value.written && res.value.current !== hash) {
+		// shortcut: a conflict only gets a notice and both versions stay where they are, upgrade when
+		// conflict copies are added.
+		notify(`Syncd: ${path} wasn't uploaded: it also changed on the server.`);
+		return null;
+	}
+	store.state.files.set(path, { hash, mtime: stat.mtime, size: stat.size });
+	passOwnWrite(store.state, res.value);
+	store.changed();
+	return null;
+};
+
+const remove: Step = async (deps, path) => {
+	const { api, vault, store } = deps;
+	const base = store.state.files.get(path);
+	// The file may be back since classify, or since the user confirmed its delete (PI6).
+	if (!base || (await vault.stat(path))) return null;
+	const res = await api.delete(path, base.hash);
+	if (!res.ok) return res.error;
+	if (!res.value.written && res.value.current !== null) {
+		return fetchTo(deps, path, res.value.current); // changed on the server: an edit beats a delete
+	}
+	store.state.files.delete(path);
+	passOwnWrite(store.state, res.value);
+	store.changed();
+	return null;
+};
+
+const restore: Step = async (deps, path) => {
+	const base = deps.store.state.files.get(path);
+	return base ? fetchTo(deps, path, base.hash) : null;
+};
+
+// Only where no local file is. If one appeared, or the blob is gone, the next pass sorts it out.
+async function fetchTo(deps: SyncDeps, path: string, hash: string): Promise<ApiError | null> {
+	const done = await download(deps, path, hash, null);
+	return typeof done === 'object' ? done.error : null;
+}
+
+// The server refused this one file; anything else (401, 5xx, no usable response) would fail for
+// every other path too.
+const isAboutOneFile = (e: ApiError): boolean => e.kind === 'status' && e.status < 500 && e.status !== 401;
+
+async function push(deps: SyncDeps): Promise<void> {
+	const { vault, store, notify, massDelete } = deps;
+	const { files } = store.state;
+	try {
+		const local = await classify(vault, store.state, notify); // again: the pull changed files and bases
+		massDelete.keepOnly((path) => local.get(path)?.status === 'deleted');
+
+		const uploads: [Step, string][] = [];
+		const deletes: [Step, string][] = [];
+		const held: string[] = [];
+		for (const [path, { status }] of local) {
+			if (status === 'changed' || status === 'new') uploads.push([upload, path]);
+			else if (status !== 'deleted') continue;
+			else if (massDelete.restoring.has(path)) deletes.push([restore, path]);
+			else if (files.get(path)?.held && !massDelete.confirmed.has(path)) held.push(path);
+			else deletes.push([remove, path]);
+		}
+		massDelete.ask(held);
+
+		// Uploads first: a rename is a create and a delete, and the content must land before the old
+		// path goes.
+		for (const [step, path] of [...uploads, ...deletes]) {
+			const error = await step(deps, path);
+			if (!error) continue;
+			if (!isAboutOneFile(error)) {
+				notify(`Syncd: sync failed: ${describeError(error)}`);
+				return; // the rest stay queued: their bases haven't changed (PI5)
+			}
+			// shortcut: a refused file (too large, or a name that clashes) is sent again and notified on
+			// every pass, upgrade when refused files are recorded in `skipped`.
+			notify(`Syncd: ${path} wasn't synced: ${describeError(error)}`);
+		}
+	} finally {
+		await store.flush();
+	}
+}

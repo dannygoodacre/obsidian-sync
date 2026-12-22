@@ -5,8 +5,9 @@ import { sha256Hex } from './sync/hash';
 
 export interface HttpRequest {
 	url: string;
-	method: 'GET';
+	method: 'GET' | 'PUT' | 'DELETE';
 	headers: Record<string, string>;
+	body?: ArrayBuffer;
 }
 
 // The body as bytes, because blobs are files, not text; JSON and error bodies are decoded here.
@@ -46,6 +47,10 @@ export type ApiError =
 	| { kind: 'too_old' };
 
 export type Result<T> = { ok: true; value: T } | { ok: false; error: ApiError };
+
+// A 412 isn't an error here: `current` (null when there is no live file) decides what it means.
+// `seq` is null when the server has no row for the path.
+export type WriteResult = { written: true; seq: number | null } | { written: false; current: string | null };
 
 export const HASH = /^[0-9a-f]{64}$/;
 export const EPOCH = /^[0-9a-f]{32}$/;
@@ -97,6 +102,17 @@ function errorResult(res: HttpResponse): { ok: false; error: ApiError } {
 	return { ok: false, error: { kind: 'malformed', status: res.status, detail: 'error body is not {error, message}' } };
 }
 
+// By segment, so / still separates folders while a space, #, ? or % in a name can't change the URL.
+const fileUrl = (path: string): string => `/v1/files/${path.split('/').map(encodeURIComponent).join('/')}`;
+
+function preconditionFailed(res: HttpResponse): Result<WriteResult> {
+	const body = parseJson(text(res));
+	if (isRecord(body) && (body.current_hash === null || (typeof body.current_hash === 'string' && HASH.test(body.current_hash)))) {
+		return { ok: true, value: { written: false, current: body.current_hash } };
+	}
+	return { ok: false, error: { kind: 'malformed', status: 412, detail: 'no valid current_hash' } };
+}
+
 export class ApiClient {
 	private readonly base: string;
 
@@ -107,12 +123,16 @@ export class ApiClient {
 		this.base = conn.serverUrl.replace(/\/+$/, '');
 	}
 
-	private async send(path: string, auth: boolean): Promise<Result<HttpResponse>> {
+	private async send(
+		path: string,
+		auth: boolean,
+		{ method = 'GET', headers: extra, body }: Partial<Omit<HttpRequest, 'url'>> = {},
+	): Promise<Result<HttpResponse>> {
 		const headers: Record<string, string> = auth
-			? { Authorization: `Bearer ${this.conn.token}`, 'X-Device-Id': this.conn.deviceName }
+			? { Authorization: `Bearer ${this.conn.token}`, 'X-Device-Id': this.conn.deviceName, ...extra }
 			: {};
 		try {
-			return { ok: true, value: await this.transport({ url: this.base + path, method: 'GET', headers }) };
+			return { ok: true, value: await this.transport({ url: this.base + path, method, headers, body }) };
 		} catch (e) {
 			return { ok: false, error: { kind: 'unreachable', detail: e instanceof Error ? e.message : String(e) } };
 		}
@@ -154,6 +174,40 @@ export class ApiClient {
 			return { ok: false, error: { kind: 'malformed', status: 200, detail: `blob ${hash} doesn't match its hash` } };
 		}
 		return { ok: true, value: res.body };
+	}
+
+	// `hash` is the hash of `data`; a null base creates the file. The response must confirm that
+	// hash, so another server's 200 (a captive portal, say) never passes for a stored file.
+	async put(path: string, data: ArrayBuffer, hash: string, base: string | null): Promise<Result<WriteResult>> {
+		const headers: Record<string, string> = base === null ? { 'If-None-Match': '*' } : { 'If-Match': `"${base}"` };
+		const sent = await this.send(fileUrl(path), true, { method: 'PUT', headers, body: data });
+		if (!sent.ok) return sent;
+		const res = sent.value;
+		if (res.status === 412) return preconditionFailed(res);
+		if (res.status !== 200 && res.status !== 201) return errorResult(res);
+		const body = parseJson(text(res));
+		if (!isRecord(body) || body.hash !== hash || !isSeq(body.seq)) {
+			return { ok: false, error: { kind: 'malformed', status: res.status, detail: "PUT response doesn't confirm the hash sent, with a seq" } };
+		}
+		return { ok: true, value: { written: true, seq: body.seq } };
+	}
+
+	// A 404 counts as written: the path never existed, so there is nothing left to delete.
+	async delete(path: string, base: string): Promise<Result<WriteResult>> {
+		const sent = await this.send(fileUrl(path), true, { method: 'DELETE', headers: { 'If-Match': `"${base}"` } });
+		if (!sent.ok) return sent;
+		const res = sent.value;
+		if (res.status === 412) return preconditionFailed(res);
+		if (res.status !== 200) {
+			const failed = errorResult(res);
+			if (failed.error.kind === 'status' && res.status === 404) return { ok: true, value: { written: true, seq: null } };
+			return failed;
+		}
+		const body = parseJson(text(res));
+		if (!isRecord(body) || !isSeq(body.seq)) {
+			return { ok: false, error: { kind: 'malformed', status: 200, detail: 'unexpected DELETE body' } };
+		}
+		return { ok: true, value: { written: true, seq: body.seq } };
 	}
 }
 

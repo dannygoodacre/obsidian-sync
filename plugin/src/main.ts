@@ -1,9 +1,12 @@
 import { Notice, Plugin, PluginSettingTab, requestUrl, type TFile, type SettingDefinitionItem, type Vault } from 'obsidian';
 import { ApiClient, describeConnection, testConnection, type Transport } from './api';
 import { DataFile } from './data';
+import { MassDeleteModal } from './mass-delete-modal';
 import { SettingsStore, deviceNameError, isSettingKey, serverUrlError } from './settings';
+import { MassDelete } from './sync/mass-delete';
 import { NfcVault } from './sync/nfc';
-import { Passes, pull } from './sync/pull';
+import { Passes } from './sync/pull';
+import { syncPass } from './sync/push';
 import { StateStore } from './sync/state';
 import { isSyncablePath, type FileStat, type Vault as SyncVault } from './sync/vault';
 
@@ -66,6 +69,16 @@ export default class SyncdPlugin extends Plugin {
 		(e) => new Notice(`Syncd: sync failed: ${e instanceof Error ? e.message : String(e)}`),
 	);
 
+	modal: MassDeleteModal | null = null;
+	massDelete = new MassDelete(
+		(paths) =>
+			new Promise((resolve) => {
+				this.modal = new MassDeleteModal(this.app, paths, resolve);
+				this.modal.open();
+			}),
+		() => void this.sync(false),
+	);
+
 	async onload(): Promise<void> {
 		await this.store.load();
 		await this.state.load();
@@ -81,6 +94,7 @@ export default class SyncdPlugin extends Plugin {
 			if (manual) new Notice('Set a valid server URL, device name and token first.');
 			return Promise.resolve();
 		}
+		if (manual) this.massDelete.askAgain();
 		return this.passes.run();
 	}
 
@@ -88,10 +102,17 @@ export default class SyncdPlugin extends Plugin {
 		const conn = this.store.connection(); // read per pass, so a settings change applies next time
 		if (!conn) return;
 		const notify = (message: string) => new Notice(message);
-		await pull({ api: new ApiClient(obsidianTransport, conn), vault: this.syncVault, store: this.state, notify });
+		await syncPass({
+			api: new ApiClient(obsidianTransport, conn),
+			vault: this.syncVault,
+			store: this.state,
+			notify,
+			massDelete: this.massDelete,
+		});
 	}
 
 	onunload(): void {
+		this.modal?.close(); // a reloaded plugin asks again, and two dialogs must never be open (PI6)
 		void this.state.flush();
 	}
 }
