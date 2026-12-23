@@ -201,11 +201,11 @@ describe('a problem is noticed once, and again by "Sync now"', () => {
 		['a 500 during the push', () => only('PUT', error(500))],
 		['a file refused for another reason', () => only('PUT', error(400))],
 		['a failed download', async () => (await theirs('theirs.md'), (req) => (req.url.includes('/v1/blobs/') ? offline() : real(req)))],
-		['another epoch', () => async (req) => {
+		['another epoch', (d) => (d.agree = false, async (req) => {
 			const res = await real(req);
 			if (!req.url.includes('/v1/changes')) return res;
 			return reply(200, { ...(JSON.parse(new TextDecoder().decode(res.body)) as object), epoch: 'f'.repeat(32) });
-		}],
+		})],
 		['a clash', async () => (await theirs('MINE.md/x.md'), real)],
 		['a blocked change', async (d) => {
 			await theirs('caf\u00e9.md');

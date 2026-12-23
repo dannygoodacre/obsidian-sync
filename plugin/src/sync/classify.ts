@@ -3,7 +3,8 @@ import type { NfcVault } from './nfc';
 import type { Base, SyncState } from './state';
 import type { FileStat } from './vault';
 
-export type LocalStatus = 'unchanged' | 'changed' | 'new' | 'deleted';
+// 'waiting': no base, and deleted elsewhere, so it's neither uploaded nor taken for a moved file.
+export type LocalStatus = 'unchanged' | 'changed' | 'new' | 'waiting' | 'deleted';
 
 // More local deletes than this within the window wait for the user (PI6). Not per pass: passes start
 // on their own, so files that go slowly are spread over many.
@@ -25,7 +26,7 @@ export interface Classified {
 }
 
 // Changed: the current hash differs from the base. New: no base. Deleted: a base but no file.
-// Updates `state` in place (touched files' stat, Unicode collisions, moves, held deletes); the
+// Updates `state` in place (touched files' stat, Unicode collisions, settled deletedElsewhere paths, moves, held deletes); the
 // pass's flush saves it.
 export async function classify(
 	vault: NfcVault,
@@ -38,7 +39,7 @@ export async function classify(
 		if (!stat) continue; // removed since the listing: the loop below marks it deleted if it has a base
 		const base = state.files.get(path);
 		if (!base) {
-			out.set(path, { status: 'new', stat, hash: null });
+			out.set(path, { status: state.deletedElsewhere.has(path) ? 'waiting' : 'new', stat, hash: null });
 			continue;
 		}
 		delete base.held; // it's back, so there is no delete to hold
@@ -61,6 +62,10 @@ export async function classify(
 		out.set(path, { status: hash === base.hash ? 'unchanged' : 'changed', stat, hash });
 	}
 
+	// Settled: the file is gone, or the server has a live one there again. A colliding path is still there.
+	for (const path of state.deletedElsewhere) {
+		if (out.get(path)?.status !== 'waiting' && !vault.collisions.has(path)) state.deletedElsewhere.delete(path);
+	}
 	for (const [path, { reason }] of state.skipped) {
 		const status = out.get(path)?.status;
 		// One the server refused is dropped once there is nothing to send: the file is gone, or matches its base.

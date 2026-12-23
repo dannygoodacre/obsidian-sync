@@ -5,6 +5,7 @@ export interface SyncStatus {
 	lastSuccess: Date | null;
 	problems: string[];
 	skipped: ReadonlyMap<string, Skipped>;
+	deletedElsewhere: ReadonlySet<string>;
 }
 
 // "Show sync status": what a notice said may be long gone, and a skipped file is easy to forget.
@@ -17,7 +18,7 @@ export class SyncStatusModal extends Modal {
 	}
 
 	onOpen(): void {
-		const { lastSuccess, problems, skipped } = this.status;
+		const { lastSuccess, problems, skipped, deletedElsewhere } = this.status;
 		this.setTitle('Sync status');
 		this.contentEl.createEl('p', {
 			text: `Last successful sync: ${lastSuccess?.toLocaleString() ?? 'none since Obsidian was opened'}`,
@@ -27,6 +28,7 @@ export class SyncStatusModal extends Modal {
 			skipped.size === 0 ? 'No skipped files.' : 'Skipped files, which are not synced:',
 			[...skipped].map(([path, { reason }]) => `${path}: ${describeSkip(reason)}`),
 		);
+		if (deletedElsewhere.size > 0) this.list('Deleted on another device but still here, so not synced:', [...deletedElsewhere]);
 	}
 
 	onClose(): void {

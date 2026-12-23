@@ -206,35 +206,6 @@ test('a later pass updates unchanged files and trashes tombstoned ones', async (
 	expect(dev.notices).toEqual([]);
 });
 
-// A restored server's cursor can't be trusted, whether the epoch says so or next < since does:
-// stop with a notice and change nothing, so reconciliation (P4) starts from intact state.
-test.each([
-	['a different epoch', 'epoch'],
-	['next < since', 'next'],
-] as const)('%s stops the pass and changes nothing', async (_, how) => {
-	await put('n.md', 'one');
-	const dev = device();
-	await dev.pass();
-	await put('n.md', 'two');
-	await put('m.md', 'new');
-	const before = structuredClone(dev.saved());
-	if (how === 'epoch') dev.store.state.epoch = '0'.repeat(32);
-
-	const real = fetchTransport(origin, syncd.url);
-	const rewound: Transport = async (req) => {
-		const res = await real(req);
-		if (how !== 'next' || !req.url.includes('/v1/changes')) return res;
-		const body = JSON.parse(text(res.body) ?? '') as { next: number };
-		return { status: res.status, body: bytes(JSON.stringify({ ...body, changes: [], more: false, next: 0 })) };
-	};
-	const files = contents(dev.local);
-	await dev.pass(rewound);
-	expect(contents(dev.local)).toEqual(files);
-	expect(dev.saved()).toEqual(how === 'epoch' ? { ...before, epoch: '0'.repeat(32) } : before);
-	expect(dev.notices).toHaveLength(1);
-	expect(dev.notices[0]).toContain('restored');
-});
-
 const nfc = 'caf\u00e9.md';
 const nfd = 'cafe\u0301.md';
 

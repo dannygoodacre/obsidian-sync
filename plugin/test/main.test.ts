@@ -6,7 +6,7 @@ import { bytes } from './memory-vault';
 // main.ts's wiring, on stand-ins for the parts of Obsidian it uses: which events and timers start a
 // pass, and what the user sees.
 
-const shown = vi.hoisted(() => ({ notices: [] as string[], dialog: [] as string[] }));
+const shown = vi.hoisted(() => ({ notices: [] as string[], dialog: [] as string[], buttons: new Map<string, () => void>() }));
 
 vi.mock('obsidian', () => {
 	class Component {
@@ -37,7 +37,12 @@ vi.mock('obsidian', () => {
 		open() { this.onOpen(); }
 	}
 	class Setting {
-		addButton() { return this; }
+		addButton(build: (b: unknown) => unknown) {
+			let label = '';
+			const b = { setButtonText: (t: string) => ((label = t), b), setCta: () => b, setDestructive: () => b, onClick: (f: () => void) => (shown.buttons.set(label, f), b) };
+			build(b);
+			return this;
+		}
 	}
 	const stub = () => class {};
 	return { Modal, Plugin: Component, Notice: class { constructor(m: string) { shown.notices.push(m); } }, PluginSettingTab: stub(), Setting: Setting, TextFileView: stub(), TFolder: stub(), requestUrl: (r: { url: string }) => request(r) };
@@ -128,6 +133,7 @@ test('passes run on load, every 60 s, on returning to the foreground and 2 s aft
 	ready();
 	await settled(plugin);
 	expect(listings).toBe(1);
+	const { saves } = plugin;
 
 	const advance = async (ms: number) => {
 		vi.advanceTimersByTime(ms);
@@ -151,7 +157,7 @@ test('passes run on load, every 60 s, on returning to the foreground and 2 s aft
 		expect(await advance(1999), event).toBe(before);
 		expect(await advance(1), event).toBe(before + 1);
 	}
-	expect(plugin.saves).toBe(1); // idle passes don't rewrite data.json
+	expect(plugin.saves).toBe(saves); // idle passes don't rewrite data.json
 });
 
 test('a download by the plugin causes one more pass, not an endless run of them', async () => {
@@ -233,7 +239,7 @@ test('PI3: a request that never settles is given up after 5 minutes, and the nex
 	expect(shown.notices).toEqual([]);
 	request = answer;
 	await vi.advanceTimersByTimeAsync(1);
-	expect(shown.notices).toEqual(['Syncd: sync failed: server unreachable (no answer within 5 minutes).']);
+	expect(shown.notices[0]).toBe('Syncd: sync failed: server unreachable (no answer within 5 minutes).');
 	await settled(plugin); // the pass queued behind it
 	expect(plugin.passes.lastSuccess).not.toBeNull();
 	for (const reject of late) reject(new Error('too late')); // unhandled, this would fail the run
@@ -251,4 +257,56 @@ test('the mass-delete dialog says how many files are already gone', () => {
 	expect(text(['n.md'], 20)).toContain('20 other files were already deleted on the server in the last 10 minutes.');
 	expect(text(['n.md'], 1)).toContain('1 other file was already deleted on the server in the last 10 minutes.');
 	expect(text(['n.md'], 0).join()).not.toContain('already deleted');
+});
+
+// The question must not come back every minute, nor stay open twice, nor outlive the plugin.
+test('PAT16: the combine dialog opens once, again on "Sync now", and "Combine" starts a pass', async () => {
+	const { app, plugin, ready } = await start();
+	await app.vault.createBinary('mine.md', bytes('mine'));
+	changes = [{ path: 'n.md', hash: await sha256Hex(bytes('theirs')), seq: 1 }, { path: 'mine.md', hash: null, seq: 2 }];
+	const titles = () => shown.dialog.filter((t) => t.startsWith('Combine this device')).length;
+	const minute = async () => {
+		vi.advanceTimersByTime(60_000);
+		await settled(plugin);
+	};
+	const { saves } = plugin;
+	ready();
+	await settled(plugin);
+	await minute();
+	expect(titles()).toBe(1);
+	expect(shown.dialog).toContain('This device has 1 file and the server has 1 file.');
+	expect(shown.dialog.join()).not.toContain('restored');
+
+	plugin.combineModal?.close();
+	await minute();
+	await minute();
+	expect(titles()).toBe(1);
+	expect(plugin.saves).toBeLessThanOrEqual(saves + 1);
+	expect(plugin.state.state.epoch).toBeNull();
+	plugin.commands.get('show-sync-status')?.();
+	expect(shown.dialog.join()).toContain('sync is waiting: this device and the server both have files');
+
+	plugin.commands.get('sync-now')?.();
+	await settled(plugin);
+	expect(titles()).toBe(2);
+	shown.buttons.get('Combine')?.();
+	await new Promise((r) => setImmediate(r));
+	await settled(plugin);
+	expect(plugin.state.state.linked).toBe(true);
+	expect(plugin.state.state.files.has('n.md')).toBe(true);
+	plugin.commands.get('show-sync-status')?.();
+	expect(shown.dialog.slice(-2)).toEqual(['Deleted on another device but still here, so not synced:', 'mine.md']);
+});
+
+test('unloading closes the combine dialog without agreeing', async () => {
+	const { app, plugin, ready } = await start();
+	await app.vault.createBinary('mine.md', bytes('mine'));
+	changes = [{ path: 'n.md', hash: await sha256Hex(bytes('theirs')), seq: 1 }];
+	ready();
+	await settled(plugin);
+	const close = vi.spyOn(plugin.combineModal ?? expect.fail('no dialog'), 'close');
+	plugin.unload();
+	expect(close).toHaveBeenCalled();
+	await settled(plugin);
+	expect(plugin.state.state.epoch).toBeNull();
 });

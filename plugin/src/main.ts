@@ -1,9 +1,11 @@
 import { Notice, Plugin, PluginSettingTab, requestUrl, TextFileView, TFolder, type TAbstractFile, type TFile, type SettingDefinitionItem, type Vault, type Workspace } from 'obsidian';
 import { ApiClient, describeConnection, givingUp, testConnection, type Transport } from './api';
+import { CombineModal } from './combine-modal';
 import { DataFile } from './data';
 import { MassDeleteModal } from './mass-delete-modal';
 import { SettingsStore, deviceNameError, isSettingKey, serverUrlError } from './settings';
 import { SyncStatusModal } from './sync-status-modal';
+import { Combine } from './sync/combine';
 import { MassDelete } from './sync/mass-delete';
 import { NfcVault } from './sync/nfc';
 import { Passes, PathTimers, type Run } from './sync/passes';
@@ -128,6 +130,16 @@ export default class SyncdPlugin extends Plugin {
 		() => void this.sync(false),
 	);
 
+	combineModal: CombineModal | null = null;
+	combine = new Combine(
+		(question) =>
+			new Promise((resolve) => {
+				this.combineModal = new CombineModal(this.app, question, resolve);
+				this.combineModal.open();
+			}),
+		() => void this.sync(false),
+	);
+
 	async onload(): Promise<void> {
 		await this.store.load();
 		await this.state.load();
@@ -160,6 +172,7 @@ export default class SyncdPlugin extends Plugin {
 			lastSuccess: this.passes.lastSuccess,
 			problems: this.store.connection() ? [...this.passes.problems.values()] : [INCOMPLETE],
 			skipped: this.state.state.skipped,
+			deletedElsewhere: this.state.state.deletedElsewhere,
 		}).open();
 	}
 
@@ -169,7 +182,10 @@ export default class SyncdPlugin extends Plugin {
 			if (manual) new Notice(INCOMPLETE);
 			return Promise.resolve();
 		}
-		if (manual) this.massDelete.askAgain();
+		if (manual) {
+			this.massDelete.askAgain();
+			this.combine.askAgain();
+		}
 		return this.passes.run(manual);
 	}
 
@@ -185,12 +201,14 @@ export default class SyncdPlugin extends Plugin {
 			notify,
 			device: conn.deviceName,
 			massDelete: this.massDelete,
+			combine: this.combine,
 		});
 	}
 
 	onunload(): void {
 		this.pathTimers.stop();
 		this.modal?.close(); // a reloaded plugin asks again, and two dialogs must never be open (PI6)
+		this.combineModal?.close();
 		void this.state.flush();
 	}
 }

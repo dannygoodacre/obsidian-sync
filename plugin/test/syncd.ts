@@ -3,9 +3,10 @@
 
 import { execFileSync, spawn } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { copyFileSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
 import type { Transport } from '../src/api';
 
@@ -13,7 +14,13 @@ export interface Syncd {
 	url: string;
 	token: string;
 	stop(): Promise<void>;
+	backup(): void;
+	// The README's restore: stop, put the backup back, give it a new epoch, start. `sql` can leave that out.
+	restore(sql?: string | null): Promise<void>;
 }
+
+const readme = readFileSync(new URL('../../README.md', import.meta.url), 'utf8');
+export const NEW_EPOCH = /"(UPDATE meta SET epoch = [^"]+)"/.exec(readme)?.[1] ?? '';
 
 const serverDir = fileURLToPath(new URL('../../server', import.meta.url));
 
@@ -23,8 +30,37 @@ export async function startSyncd(env: Record<string, string> = {}): Promise<Sync
 	execFileSync('go', ['build', '-o', bin, './cmd/syncd'], { cwd: serverDir, stdio: 'inherit' });
 
 	const token = randomBytes(32).toString('hex');
+	const db = join(dir, 'vault.db');
+	const saved = join(dir, 'backup.db');
+	const sql = (file: string, statement: string) => {
+		const conn = new DatabaseSync(file);
+		conn.exec(statement);
+		conn.close();
+	};
+	let running = await launch(bin, { ...process.env, SYNC_ADDR: '127.0.0.1:0', SYNC_DB: db, SYNC_TOKEN: token, ...env });
+	const syncd: Syncd = {
+		url: running.url,
+		token,
+		async stop() {
+			await running.stop();
+			rmSync(dir, { recursive: true, force: true });
+		},
+		backup: () => sql(db, `VACUUM INTO '${saved}'`),
+		async restore(statement = NEW_EPOCH) {
+			await running.stop();
+			copyFileSync(saved, db);
+			for (const extra of ['-wal', '-shm']) rmSync(db + extra, { force: true });
+			if (statement !== null) sql(db, statement);
+			running = await launch(bin, { ...process.env, SYNC_ADDR: '127.0.0.1:0', SYNC_DB: db, SYNC_TOKEN: token, ...env });
+			syncd.url = running.url;
+		},
+	};
+	return syncd;
+}
+
+async function launch(bin: string, env: NodeJS.ProcessEnv): Promise<{ url: string; stop(): Promise<void> }> {
 	const proc = spawn(bin, [], {
-		env: { ...process.env, SYNC_ADDR: '127.0.0.1:0', SYNC_DB: join(dir, 'vault.db'), SYNC_TOKEN: token, ...env },
+		env,
 		stdio: ['ignore', 'ignore', 'pipe'],
 	});
 	const exited = new Promise<void>((resolve) => proc.once('exit', () => resolve()));
@@ -51,11 +87,9 @@ export async function startSyncd(env: Record<string, string> = {}): Promise<Sync
 
 	return {
 		url,
-		token,
 		async stop() {
 			proc.kill('SIGTERM');
 			await exited;
-			rmSync(dir, { recursive: true, force: true });
 		},
 	};
 }

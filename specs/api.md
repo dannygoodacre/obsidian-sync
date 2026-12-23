@@ -67,7 +67,7 @@ Returns rows with `seq > since`, in ascending seq order. `limit` defaults to 500
 
 `epoch` is in every response, including an empty one. It is 32 lowercase hex characters that identify this copy of the vault's history. It stays the same across writes, deletes and restarts, and changes only when the server is restored from a backup (server I10), because a restore moves `seq` backwards and a saved cursor then points past rows that don't exist yet.
 
-**Client rule:** the client saves the epoch with its cursor. If a response has a different epoch from the saved one, or `next < since`, it discards the cursor and re-syncs from `since=0`. It compares each local file with the server by hash, treats any difference as a conflict (conflict copies), and never overwrites a local file. `next < since` is the backstop if the restore step that changes the epoch was forgotten.
+**Client rule:** the client saves the epoch with its cursor. If a response has a different epoch from the saved one, or `next < since`, it discards the cursor and re-syncs from `since=0`, once the user agrees if both sides have files (2026-12-23, plugin.md). It compares each local file with the server by hash, treats any difference as a conflict (conflict copies), and never overwrites a local file. `next < since` is the backstop if the restore step that changes the epoch was forgotten.
 
 ### GET /v1/blobs/{hash}
 

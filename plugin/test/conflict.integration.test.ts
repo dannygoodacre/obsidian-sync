@@ -248,8 +248,9 @@ test('PAT14: a new file where another device deleted one is kept and pushed', as
 });
 
 // PAT12: the first link has saved its epoch by the time it stops, on the tombstone itself or on a
-// failed request before it. Neither may make the file look like a new note in a later pass.
-test.each(['the tombstone', 'a dropped download'])('PAT12: a first link stopped by %s keeps the file waiting, also after a restart', async (stop) => {
+// failed request before it. Neither may make the file look like a new note in a later pass, nor keep the
+// other files waiting.
+test.each(['the tombstone', 'a dropped download'])('PAT12: a first link past %s keeps only that file waiting, also after a restart', async (stop) => {
 	const { desktop } = await pair({ 'a.md': 'a', 'k.md': 'k', 't.md': 'old' });
 	await desktop.local.moveToTrash('t.md');
 	await desktop.pass();
@@ -265,12 +266,10 @@ test.each(['the tombstone', 'a dropped download'])('PAT12: a first link stopped 
 	expect(phone.saved()?.epoch).not.toBeNull();
 	for (let i = 0; i < 4; i++) {
 		if (i === 2) await phone.restart();
-		phone.notices.length = 0;
 		await phone.pass();
 		expect(localFiles(phone)).toEqual({ 'a.md': 'a', 'k.md': 'k', 't.md': 'an old copy', 'mine.md': 'mine' });
-		expect(await serverPaths()).toEqual(['a.md', 'k.md']);
-		expect(phone.notices).toHaveLength(1);
-		expect(phone.notices[0]).toContain('t.md was deleted on another device');
+		expect(await serverPaths()).toEqual(['a.md', 'k.md', 'mine.md']);
+		expect(phone.saved()?.deletedElsewhere).toEqual(new Set(['t.md']));
 	}
 	expect(phone.local.trashed).toEqual([]);
 });

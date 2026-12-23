@@ -49,7 +49,9 @@ One object under `sync` in `data.json`, beside the settings, saved with `saveDat
 
 - `epoch`: the server epoch the cursor belongs to.
 - `cursor`: the `seq` up to which every server change is applied here (PI2).
-- `linked`: `true` once this device has fully caught up with the server at least once, meaning a pull has applied every page of changes (2026-12-22). Until then the device is in its first link, and a local file that the server lists as deleted may be an old copy rather than a new note, so it waits for the user (§7). A saved `epoch` doesn't prove the first link finished, because it's saved with the first page. State from 0.3.1 or earlier has no `linked`, so it counts as unfinished until the next complete pull.
+- `linked`: `true` once this device has fully caught up with the server at least once, meaning a pull has applied every page of changes (2026-12-22). Until then the device is in its first link, and a local file that the server lists as deleted may be an old copy rather than a new note, so it waits for the user (§7). Combining (§7) removes it until that has caught up. A saved `epoch` doesn't prove the first link finished, because it's saved with the first page. State from 0.3.1 or earlier has no `linked`, so it counts as unfinished until the next complete pull.
+- `combining`: present from the moment a device starts combining with a server's history (§7) until a push has also got to its end, with how many files were downloaded, uploaded and saved as conflict copies so far (2026-12-23). Optional: 0.6.0 and earlier have none.
+- `deletedElsewhere`: the paths with a local file that the server listed as deleted during a first link (§7, 2026-12-23). Optional: 0.6.0 and earlier have none.
 - `files`: for each synced path, the **base**: the hash both sides last agreed on, plus the local `mtime` and `size` when that hash was last seen. The `mtime` and `size` are only a cache for skipping re-hashes: a file whose `mtime` or `size` differs is re-hashed, and if the hash still matches they are refreshed. That isn't a base change. A base can also be marked as held: its file is missing locally and the delete waits for the user (PI6). Or it can be marked as moved, with the new path (`movedTo`, 2026-12-22): its file is missing locally, but one with exactly the base's hash is at that path (§8). Every pass checks the mark again and drops it once that file is gone or its content differs; it goes with the base when the old path is deleted on the server.
 - `skipped`: paths left out of sync and why (`too_large`, `case_collision`, `path_conflict`, `unicode_collision`). For the three the server decides, also the local file's `mtime` and `size` when it was refused (2026-12-22), so a change is noticed even if it was made while Obsidian was closed. An entry without them, as 0.5.0 and earlier saved it (just the reason), is valid and is sent again in the next pass.
 - `recentDeletes`: when this device last sent each delete the user wasn't asked about, for the 10-minute count (PI6, 2026-12-22). Saved before the deletes are sent, so a restart doesn't start the count again. It's optional, since 0.5.0 and earlier have none. Expired entries are removed only when the next delete is sent, so expiring doesn't rewrite `data.json`.
@@ -72,19 +74,19 @@ Vault events count only once the layout is ready, because Obsidian raises `creat
 
 Mobile plugins run only while Obsidian is open; there is no background sync.
 
-**Notices** (2026-12-22). A problem is anything that keeps a pass from finishing, or that leaves a file for the next pass: the server can't be reached, a `401`, a `5xx`, names that clash, a blocked change, a changed epoch, an error in the plugin.
+**Notices** (2026-12-22). A problem is anything that keeps a pass from finishing, or that leaves a file for the next pass: the server can't be reached, a `401`, a `5xx`, names that clash, a blocked change, combining that waits for the user (§7), an error in the plugin.
 - Each problem is shown once. An automatic pass that hits the same problem as the pass before stays quiet, until the problem changes or a pass succeeds. An unreachable server is one problem, whatever the network error says.
 - "Sync now" always shows it.
-- One-off news, such as a conflict copy being made, is always shown.
+- One-off news, such as a conflict copy being made or combining having finished, is always shown.
 
-**Status** (2026-12-22). The command "Show sync status" opens a dialog, the same on desktop and mobile, with the last successful sync, the current problem if any, and the skipped files with the reason in plain words.
-- A sync is successful if it got to the end with no problem. Skipped files don't count against it.
+**Status** (2026-12-22). The command "Show sync status" opens a dialog, the same on desktop and mobile, with the last successful sync, the current problem if any, the skipped files with the reason in plain words, and the files that wait because they were deleted on another device (§7).
+- A sync is successful if it got to the end with no problem. Skipped files, and files deleted on another device, don't count against it.
 - The time isn't saved, because that would rewrite `data.json` on every idle pass. After a restart it reads "none since Obsidian was opened" until a pass succeeds.
 - While the settings are incomplete, that is the problem shown.
 
 ## 5. A sync pass
 
-**Pull.** Call `GET /v1/changes?since=<cursor>` until `more` is false. If the epoch differs from the saved one, or `next < since`, stop and run reconciliation (§7). For each change:
+**Pull.** Call `GET /v1/changes?since=<cursor>` until `more` is false. If there is no saved epoch, the epoch differs from the saved one, or `next < since`, combine first (§7). For each change:
 
 | Remote | Local | Action |
 |---|---|---|
@@ -94,10 +96,10 @@ Mobile plugins run only while Obsidian is open; there is no background sync.
 | new hash | changed or new, with any other hash | Conflict (§6) |
 | tombstone | unchanged | Move the file to Obsidian's trash, drop the base |
 | tombstone | changed | Keep the edit: drop the base, so the push sends it as a create (`If-None-Match: *`) |
-| tombstone | new | The same: keep the file and push it as a create (2026-12-22). During a first link (no `linked`, §3) it waits for the deleted-elsewhere question instead (§7) |
+| tombstone | new | The same: keep the file and push it as a create (2026-12-22). During a first link (no `linked`, §3) it goes on the deleted-elsewhere list instead (§7) |
 | tombstone | missing | Drop the base |
 
-"Local" is the file as it is when the change is applied, not when the pass began, so an edit made during the pull counts. If the file changes while its own change is being applied, nothing is overwritten or trashed: the pull stops before that change with a notice, and the next pass handles it (PI1). A pull also stops, with a notice, before a change to a `unicode_collision` path, and before a tombstone that waits for the deleted-elsewhere question.
+"Local" is the file as it is when the change is applied, not when the pass began, so an edit made during the pull counts. If the file changes while its own change is being applied, nothing is overwritten or trashed: the pull stops before that change with a notice, and the next pass handles it (PI1). A pull also stops, with a notice, before a change to a `unicode_collision` path.
 
 **Unsaved typing** (2026-12-22). Obsidian saves an open note 2 s after the last keystroke. If the file changes before that, Obsidian merges the typing into the new content and silently drops the parts that don't fit. So before a change is compared with a local file, and again right before that file is overwritten or trashed, the plugin saves the typing in every pane showing it. The typing then counts as a local edit, with the results in the table above. If it can't be saved, the file isn't touched. Notes with no incoming change aren't saved early.
 
@@ -155,11 +157,11 @@ The order keeps every version (PI1):
 
 The copy has no base, so the push half of the same pass uploads it as a new file.
 
-Making a copy shows one notice, on that device only (2026-12-22): `Syncd: <path> also changed on another device. Your version is saved as <copy name>`.
+Making a copy shows one notice, on that device only (2026-12-22): `Syncd: <path> also changed on another device. Your version is saved as <copy name>`. While combining (§7) there is no notice per copy, only the count at the end (2026-12-23).
 
 ## 7. First link and epoch change
 
-On first link (no saved epoch) or an epoch change, discard `cursor`, `linked` and the bases and pull from `since=0`. Then compare per path:
+On a first link (no saved epoch), a different epoch (a restored server, or another one) or `next < since`, the device **combines** its files with the server's: once the user agrees, discard `cursor`, `linked` and the bases, list from `since=0`, and compare per path:
 
 | Server | Device | Action |
 |---|---|---|
@@ -169,6 +171,28 @@ On first link (no saved epoch) or an epoch change, discard `cursor`, `linked` an
 | live, different hash | file | Conflict (§6) |
 | tombstone | file | Add to the **deleted elsewhere** list |
 | tombstone | no file | Nothing |
+
+"File" is the file as it is when its change is applied, with the typing saved first, as in every pull (§5).
+
+**The question** (2026-12-23).
+- If the device and the server both have files, a dialog says how many each has and asks whether to combine them. If the device synced before, it also says that the server was restored or is another one. If either side has no files, there is no question.
+- The count covers the whole listing, and every local file, also those of a `unicode_collision`. The server may change after it: what's applied is always a new listing.
+- Until the user agrees, nothing changes on either side, and the saved epoch, cursor, `linked` and base hashes stay as they were.
+- Closing the dialog without agreeing means not now. Nothing syncs, that is the current problem in "Show sync status", and the question comes back on "Sync now" or plugin load, not on every pass. The pass doesn't wait for the dialog (PI3), and there is never more than one.
+- An answer holds for the epoch it was given for. Agreeing saves the new epoch with cursor 0, no `linked`, no bases, and `combining` (§3). From then on an interrupted combine goes on by itself, also after a restart, unless the epoch changes again.
+
+**What is forgotten** (2026-12-23).
+- A file deleted here whose delete was never sent comes back, because without its base it's "live, no file". Held mass deletes go the same way, and a move that wasn't sent leaves the file under both names. The 10-minute count (PI6) is kept.
+- A path the server refused is sent again, since another history may accept it.
+
+**One copy of the same text** (2026-12-23). After a restore the server's version keeps the path and the device's newer text becomes a conflict copy. If several devices hold the same newer text, one copy is enough. So while combining, no copy is made if the server's listing has a live conflict copy of that note (same folder, §6's name pattern for any device, same extension) with exactly that content.
+- The text is then saved here under that copy's name straight away, so it isn't lost if the copy is deleted on the server in the meantime (PI1).
+- If a different local file has that name, this device makes its own copy after all.
+- Two devices that combine at the same moment may still make two. That's accepted.
+
+**When it finishes** (2026-12-23), once a pull and a push have both got to the end, one notice says how many files were downloaded, uploaded and saved as conflict copies, and how many are on the list below. A conflict counts as a download, a copy and, when the copy is sent, an upload. The counts are saved, so they go on after a restart.
+
+**Deleted elsewhere, until #57 adds its modal** (2026-12-23). A listed file is left as it is and isn't uploaded, also when it's edited, and the rest of the sync carries on. The cursor passes the tombstone, so the path is saved in `deletedElsewhere` (§3). "Show sync status" lists these files. A path leaves the list when its local file is gone, or when the server has a live file there again; then the normal rules apply.
 
 The **deleted elsewhere** list is one modal. Each file gets "delete here" (Obsidian's trash) or "keep and upload", plus "do the same for all". Sync carries on for other paths while the modal is open; listed paths wait for an answer.
 
@@ -221,6 +245,7 @@ Not seen on a device: giving up on a request after 5 minutes (§5). Only the aut
 plugin/manifest.json        Obsidian manifest; version bumped by release-please
 plugin/src/main.ts          Plugin entry: settings tab, triggers, Obsidian Vault adapter
 plugin/src/mass-delete-modal.ts  The mass-delete dialog
+plugin/src/combine-modal.ts  The dialog that asks before combining
 plugin/src/sync-status-modal.ts  The "Show sync status" dialog
 plugin/src/sync/            Engine: passes, pull, push, conflicts, reconciliation (no Obsidian imports)
 plugin/src/api.ts           Typed client for api.md over requestUrl
@@ -260,8 +285,10 @@ Given / When / Then, against a real `syncd`. Each becomes at least one test, whi
 - **PAT8. Renames:** a rename, a case-only rename and a file-to-folder change each arrive on another device as the same rename, also where the filesystem ignores case.
 - **PAT9. Skipped:** a file over `SYNC_MAX_BYTES` is skipped with a notice, and every other file still syncs.
 - **PAT10. First link:** given different files on device and server, reconciliation applies §7's table and loses no content.
-- **PAT11. Epoch change:** given a server restored with a new epoch, the next pass reconciles instead of trusting the cursor, and no local edit is lost.
+- **PAT11. Epoch change:** given a server restored with a new epoch, the next pass reconciles, once the user agrees (PAT16, 2026-12-23), instead of trusting the cursor, and no local edit is lost.
 - **PAT12. Deleted elsewhere:** given a local file whose path is tombstoned, first link lists it in the modal and changes nothing until the user answers.
 - **PAT13. Mass delete:** given more than 20 synced files, or all of them, missing locally, a pass deletes nothing on the server, still syncs everything else, and asks. If they go missing over several passes within 10 minutes, at most 20 are deleted before it asks, also across a restart (2026-12-22). Confirming deletes only the listed files that are still missing; restoring brings them back; closing the dialog keeps the deletes held.
 - **PAT14. New file over a tombstone:** given a device that has finished its first link, a new local file at a path another device deleted is kept and pushed as a create.
 - **PAT15. Big move:** given more than 20 files moved, a pass moves them all on the server and asks nothing, also when it's interrupted and continued by the next pass or after a restart. Real deletes in the same pass are still counted and asked about.
+- **PAT16. Asking before combining:** given files on both the device and the server, a first link, a changed epoch or `next < since` changes nothing on either side until the user agrees, and says how many files each has. Closing the dialog asks again only on "Sync now" or plugin load. Once agreed, an interrupted combine goes on after a restart without asking. If either side has no files, nothing is asked (2026-12-23).
+- **PAT17. One copy after a restore:** given two devices with the same newer text of a note, after a restore and both combining one after the other, both hold the server's version and one conflict copy (2026-12-23).
