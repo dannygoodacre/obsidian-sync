@@ -13,7 +13,8 @@ In development, not yet usable.
 | Server: config, shutdown, GC ticker (M3) | Done |
 | Plugin: settings and Test connection (P1) | Done |
 | Plugin: pull (P2) | Done |
-| Plugin: push, conflicts and first link (P3–P4) | In progress |
+| Plugin: push, conflicts and automatic sync (P3) | Done |
+| Plugin: first link and hardening (P4) | In progress |
 
 ## Repository layout
 
