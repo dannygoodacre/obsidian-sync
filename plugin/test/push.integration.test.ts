@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, expect, test, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest';
 import type { Change, HttpRequest, HttpResponse, Transport } from '../src/api';
 import { sha256Hex } from '../src/sync/hash';
 import { deviceOn, origin } from './device';
@@ -144,6 +144,23 @@ test.each([['create', undefined], ['edit', 'v0']] as const)('PAT7, PI5: a lost r
 	await expectBasesMatch(dev);
 	expect(localFiles(dev)).toEqual({ 'n.md': 'mine' });
 	expect(dev.notices).toHaveLength(1);
+});
+
+// The pass gave up on the PUT, which reached the server after all, and the note was edited in between.
+test.each([['create', undefined], ['edit', 'v0']] as const)('PAT7, PI1: a %s that lands late, after another edit, loses no text', async (_, first) => {
+	const dev = await deviceWith({ 'keep.md': 'k', ...(first === undefined ? {} : { 'n.md': first }) });
+	await dev.local.write('n.md', bytes('one'));
+	let late: HttpRequest | undefined;
+	await dev.pass((req) => (req.method === 'PUT' ? ((late = req), Promise.reject(new Error('no answer'))) : real(req)));
+	await dev.local.write('n.md', bytes('one two'));
+	if (!late) throw new Error('no PUT');
+	await real(late);
+	await dev.pass();
+	const files = localFiles(dev);
+	expect(Object.keys(files)).toHaveLength(3);
+	expect(files['n.md']).toBe('one'); // the version that landed keeps the path; the newer one is the copy
+	expect(Object.entries(files).find(([p]) => p.includes('(conflict'))?.[1]).toBe('one two');
+	expect(await serverFiles()).toEqual(files);
 });
 
 // PAT7: the other route, where the retry comes after the pull, as when the HTTP layer resends.
@@ -386,4 +403,116 @@ test('PAT13, PI6: a used confirmation never deletes a later version unasked', as
 	await dev.pass();
 	expect(dev.asked).toHaveLength(2);
 	expect(await serverFiles()).toEqual({ 'a.md': 'v2' });
+});
+
+// PI6: passes start on their own, so files that go slowly are spread over many small passes.
+describe('a mass delete spread over several passes', () => {
+	const TEN_MINUTES = 10 * 60_000;
+
+	beforeEach(() => {
+		vi.useFakeTimers({ toFake: ['Date'] });
+	});
+
+	afterEach(() => {
+		vi.useRealTimers();
+	});
+
+	const lose = async (dev: Device, from: number, to: number) => {
+		for (let i = from; i < to; i++) await dev.local.moveToTrash(`n${i}.md`);
+	};
+	const left = async () => Object.keys(await serverFiles()).length;
+
+	test('PAT13, PI6: 60 of 100 files going one by one are held after 20', async () => {
+		const dev = await deviceWith(numbered(100));
+		await lose(dev, 0, 17);
+		await dev.pass();
+		for (let i = 17; i < 60; i++) {
+			await lose(dev, i, i + 1);
+			await dev.pass();
+		}
+		expect(await left()).toBe(80);
+		expect(dev.asked).toMatchObject([{ paths: ['n20.md'], sent: 20 }]); // one dialog, from the 21st on
+
+		// The other 39 went while it was open: not covered by the answer, but asked about at once.
+		await dev.asked[0]?.answer('delete');
+		expect(dev.passesAsked.count).toBe(1);
+		await dev.pass();
+		expect(await left()).toBe(79);
+		expect(dev.asked).toHaveLength(2);
+		expect(dev.asked[1]?.paths).toHaveLength(39);
+
+		await dev.asked[1]?.answer(null);
+		await dev.pass();
+		await dev.pass();
+		expect(dev.asked).toHaveLength(2); // closed: no nagging
+		expect(await left()).toBe(79);
+	});
+
+	test('PAT13, PI6: the count survives a restart, and one killed before its deletes were confirmed', async () => {
+		const dev = await deviceWith(numbered(50));
+		await lose(dev, 0, 10);
+		await dev.pass();
+		await dev.restart();
+		await lose(dev, 10, 20);
+		let saved: unknown;
+		await dev.pass(hook((r) => r.method === 'DELETE', () => Promise.resolve((saved = dev.saved()?.recentDeletes.size))));
+		expect(saved).toBe(20);
+		await dev.restart();
+		await lose(dev, 20, 21);
+		await dev.pass();
+		expect(dev.asked).toMatchObject([{ paths: ['n20.md'], sent: 20 }]);
+		expect(await left()).toBe(30);
+	});
+
+	test('PAT13, PI6: deletes more than 10 minutes old no longer count, and expiring writes nothing', async () => {
+		const dev = await deviceWith(numbered(50));
+		await lose(dev, 0, 20);
+		await dev.pass();
+		const before = dev.saved();
+		vi.setSystemTime(Date.now() + TEN_MINUTES);
+		await dev.pass();
+		expect(dev.saved()).toEqual(before);
+		await lose(dev, 20, 40);
+		await dev.pass();
+		expect(dev.asked).toEqual([]);
+		expect(await left()).toBe(10);
+		expect(dev.saved()?.recentDeletes.size).toBe(20);
+	});
+
+	test.each([['delete', 0], ['restore', 1]] as const)('PAT13, PI6: after answering "%s", the next ordinary delete asks %i times', async (answer, times) => {
+		const dev = await deviceWith(numbered(50));
+		await lose(dev, 0, 20);
+		await dev.pass();
+		await lose(dev, 20, 21);
+		await dev.pass();
+		await dev.asked[0]?.answer(answer);
+		await dev.pass();
+		expect(await left()).toBe(answer === 'delete' ? 29 : 30);
+		await lose(dev, 30, 31);
+		await dev.pass();
+		expect(dev.asked).toHaveLength(1 + times);
+	});
+
+	test('PAT13, PI6: confirmed deletes do not count towards the next question', async () => {
+		const dev = await deviceWith(numbered(50));
+		await lose(dev, 0, 25);
+		await dev.pass();
+		await dev.asked[0]?.answer('delete');
+		await dev.pass();
+		await lose(dev, 25, 26);
+		await dev.pass();
+		expect(dev.asked).toHaveLength(1);
+		expect(await left()).toBe(24);
+	});
+
+	test('PAT15, PI6: moves do not count, nor do deletes that never reached the server', async () => {
+		const dev = await deviceWith(numbered(50));
+		for (let i = 0; i < 25; i++) dev.local.rename(`n${i}.md`, `moved/${i}.md`);
+		await dev.pass();
+		await lose(dev, 25, 40);
+		for (let i = 0; i < 3; i++) await dev.pass((req) => (req.method === 'DELETE' ? Promise.reject(new Error('offline')) : real(req)));
+		await dev.pass();
+		expect(dev.asked).toEqual([]);
+		expect(await left()).toBe(35);
+	});
 });

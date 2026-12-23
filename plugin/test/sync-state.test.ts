@@ -180,7 +180,7 @@ test('two names that collide in NFC are both skipped, with one notice, and never
 	const notices: string[] = [];
 
 	expect((await run(vault, state, notices)).size).toBe(0);
-	expect(state.skipped.get(nfc)).toBe('unicode_collision');
+	expect(state.skipped.get(nfc)).toEqual({ reason: 'unicode_collision' });
 	expect(notices).toHaveLength(1);
 	expect(notices[0]).toContain(nfc);
 	expect(notices[0]).toContain(nfd);
@@ -199,7 +199,9 @@ test('state round-trips through data.json beside the settings', async () => {
 	a.state.state.cursor = 7;
 	a.state.state.linked = true;
 	a.state.state.files.set('__proto__', { hash: 'a'.repeat(64), mtime: 1.5, size: 3, movedTo: 'b/n.md' });
-	a.state.state.skipped.set('big.bin', 'too_large');
+	a.state.state.skipped.set('big.bin', { reason: 'too_large', mtime: 1.5, size: 9 });
+	a.state.state.skipped.set(nfc, { reason: 'unicode_collision' });
+	a.state.state.recentDeletes.set('gone.md', 1_766_400_000_000);
 	await a.state.flush();
 
 	const b = stores(a.raw.saved);
@@ -224,6 +226,37 @@ test('saving state keeps the settings, and saving settings keeps the state', asy
 	expect(again.state.state.cursor).toBe(3);
 });
 
+// A reset would lose every base, turning each note edited on two devices into a conflict.
+test('state saved by 0.5.0, with bare reasons in `skipped` and no recent deletes, loads without a reset', async () => {
+	const files = { 'n.md': { hash: 'a'.repeat(64), mtime: 1, size: 1 } };
+	const skipped = { 'a.md': 'too_large', 'b.md': 'case_collision', 'c.md': 'path_conflict', [nfc]: 'unicode_collision' };
+	const s = stores({ ...settings, sync: { epoch, cursor: 7, linked: true, files, skipped } });
+	await s.state.load();
+	expect(s.notices).toEqual([]);
+	expect(s.state.state).toMatchObject({ epoch, cursor: 7, linked: true });
+	expect(Object.fromEntries(s.state.state.files)).toEqual(files);
+	expect(s.state.state.recentDeletes.size).toBe(0);
+	expect(Object.fromEntries(s.state.state.skipped)).toEqual(Object.fromEntries(Object.entries(skipped).map(([p, reason]) => [p, { reason }])));
+});
+
+// A pass runs every minute, and data.json may be watched by backups or other sync tools.
+test('a flush with nothing new writes nothing, unless the last write failed', async () => {
+	const s = stores(settings);
+	await s.state.load();
+	await s.state.flush();
+	await s.state.flush();
+	expect(s.raw.saves).toBe(1);
+
+	const { saveData } = s.raw;
+	s.raw.saveData = () => Promise.reject(new Error('disk full'));
+	s.state.state.cursor = 1;
+	await expect(s.state.flush()).rejects.toThrow('disk full');
+	s.raw.saveData = saveData;
+	s.state.state.cursor = 0; // what was last known to be on disk: the failed write may have changed it
+	await s.state.flush();
+	expect(s.raw.saves).toBe(2);
+});
+
 test('no sync part is a first run: empty state, no notice', async () => {
 	const s = stores(settings);
 	await s.state.load();
@@ -245,6 +278,9 @@ test('a corrupt or wrongly shaped sync part falls back to an empty state with on
 		{ ...good, files: { 'n.md': { hash: 'a'.repeat(64), mtime: '1', size: 1 } } },
 		{ ...good, files: { 'n.md': { hash: 'a'.repeat(64), mtime: 1, size: 1, movedTo: 7 } } },
 		{ ...good, skipped: { 'n.md': 'whatever' } },
+		{ ...good, recentDeletes: { 'n.md': 'now' } },
+		{ ...good, skipped: { 'n.md': { reason: 'whatever' } } },
+		{ ...good, skipped: { 'n.md': { reason: 'too_large', mtime: '1' } } },
 	];
 	for (const sync of bad) {
 		const s = stores({ ...settings, sync });
@@ -279,6 +315,7 @@ describe('saving', () => {
 		await vi.advanceTimersByTimeAsync(1);
 		expect(s.raw.saves).toBe(1);
 
+		s.state.state.cursor++;
 		s.state.changed();
 		await vi.advanceTimersByTimeAsync(2000);
 		await s.state.flush();

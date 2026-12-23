@@ -6,20 +6,29 @@ import { classify, type Classified } from './classify';
 import { saveCopy } from './conflict';
 import { sha256Hex } from './hash';
 import type { NfcVault } from './nfc';
+import type { Problem } from './passes';
 import type { StateStore } from './state';
-import type { FileStat } from './vault';
+import type { FileStat, Vault } from './vault';
 
 export interface PullDeps {
 	api: Pick<ApiClient, 'changes' | 'blob'>;
 	vault: NfcVault;
 	store: StateStore;
-	notify: (message: string) => void;
+	notify: (message: string) => void; // one-off news, always shown
+	problem: Problem;
 	device: string; // names conflict copies
 	limit?: number; // page size; the server's default when unset
 }
 
 const sameStat = (a: FileStat | null, b: FileStat | null): boolean =>
 	a === b || (a !== null && b !== null && a.mtime === b.mtime && a.size === b.size);
+
+// The file as it is with any unsaved typing in it. Without that, a note open in an editor looks unchanged,
+// and Obsidian then merges the typing into the new content, dropping what doesn't fit (PI1).
+async function statWithTyping(vault: Vault, path: string): Promise<FileStat | null> {
+	await vault.saveEditors(path);
+	return vault.stat(path);
+}
 
 // `copy`: applied, with this device's version saved under that path first. `clash`: not applied,
 // because of the local file at that path.
@@ -29,6 +38,10 @@ type Applied = 'applied' | 'blocked' | 'blob_gone' | { copy: string } | { clash:
 // saving one of the two under a conflict copy's name if that's ever seen in practice.
 export const describeClash = (path: string, clash: string): string =>
 	`Syncd: ${path} is waiting: it can't be saved on this device next to ${clash}. Rename or move ${clash}, then sync again.`;
+
+// One problem per kind of failure: the detail of an unreachable server varies while a phone is offline.
+export const failed = ({ problem }: Pick<PullDeps, 'problem'>, e: ApiError): void =>
+	problem(`Syncd: sync failed: ${describeError(e)}`, 'status' in e ? `${e.kind} ${e.status}` : e.kind);
 
 // Downloads a blob to a path and sets its base. `expected` is the local file's stat as last seen
 // (null: no file). It's compared after the download, however long that took, so a file edited or
@@ -50,12 +63,12 @@ export async function download(
 		// If the file is there now it was created meanwhile, which the next line catches.
 		if (clash !== null && !(await vault.stat(path))) return { clash };
 	}
-	if (!sameStat(await vault.stat(path), expected)) return 'blocked';
+	if (!sameStat(await statWithTyping(vault, path), expected)) return 'blocked';
 	let copy: string | null = null;
 	if (conflict) {
 		copy = await saveCopy(deps, path, await vault.read(path));
 		// An edit since the read isn't in the copy (PI1).
-		if (!sameStat(await vault.stat(path), expected)) return 'blocked';
+		if (!sameStat(await statWithTyping(vault, path), expected)) return 'blocked';
 	}
 	await vault.write(path, got.value);
 	const stat = await vault.stat(path);
@@ -76,7 +89,7 @@ async function apply(deps: PullDeps, change: Change, local: Classified | undefin
 	const base = state.files.get(path);
 	if (hash !== null && base?.hash === hash) return 'applied'; // nothing to pull
 	if (vault.collisions.has(path)) return 'blocked';
-	const now = await vault.stat(path);
+	const now = await statWithTyping(vault, path);
 	if (now) {
 		const known = local && sameStat(now, local.stat) ? local.hash : null;
 		const current = known ?? (await sha256Hex(await vault.read(path)));
@@ -92,7 +105,7 @@ async function apply(deps: PullDeps, change: Change, local: Classified | undefin
 		// note, so it waits for the user (PAT12).
 		if (!base && !state.linked) return 'blocked';
 		if (!edited) {
-			if (!sameStat(await vault.stat(path), now)) return 'blocked'; // edited while it was hashed (PI1)
+			if (!sameStat(await statWithTyping(vault, path), now)) return 'blocked'; // edited while it was hashed (PI1)
 			await vault.moveToTrash(path); // unchanged: it's on the server (PI1)
 		}
 		// An edit beats a delete (PAT6): without a base, the push creates the file again.
@@ -117,29 +130,29 @@ function describeBlocked({ path, hash }: Change, { vault, store: { state } }: Pu
 	return `Syncd: sync stopped: ${path} was edited while it was syncing. The next sync picks it up.`;
 }
 
-// One pull: true if it applied every change. Notifies when it stops early, except for a blob that's
+// One pull: true if it applied every change. Reports a problem when it stops early, except for a blob that's
 // gone; throws only if the vault or saving state fails.
 export async function pull(deps: PullDeps): Promise<boolean> {
-	const { store, notify } = deps;
+	const { store, notify, problem } = deps;
 	const state = store.state;
 	try {
 		const local = await classify(deps.vault, state, notify);
 		if (state.epoch === null && state.files.size > 0) {
-			notify('Syncd: the sync state has files but no server epoch. Sync is paused: reconciling it comes in a later version.');
+			problem('Syncd: the sync state has files but no server epoch. Sync is paused: reconciling it comes in a later version.');
 			return false;
 		}
 		let since = state.cursor; // 0 on first link: no saved epoch and an empty state
 		for (;;) {
 			const res = await deps.api.changes(since, deps.limit);
 			if (!res.ok) {
-				notify(`Syncd: sync failed: ${describeError(res.error)}`);
+				failed(deps, res.error);
 				return false;
 			}
 			const page = res.value;
 			// A new epoch or a cursor past the end means the server was restored: the saved cursor
 			// and bases can't be trusted, so change nothing until reconciliation exists.
 			if ((state.epoch !== null && page.epoch !== state.epoch) || page.next < since) {
-				notify('Syncd: the server was restored from a backup. Sync is paused: reconciling with it comes in a later version.');
+				problem('Syncd: the server was restored from a backup. Sync is paused: reconciling with it comes in a later version.');
 				return false;
 			}
 			state.epoch = page.epoch; // set before any base, so a mid-page save never has bases without it
@@ -148,7 +161,7 @@ export async function pull(deps: PullDeps): Promise<boolean> {
 			for (const change of page.changes) {
 				const done = await apply(deps, change, local.get(change.path));
 				if (typeof done === 'object' && 'error' in done) {
-					notify(`Syncd: sync failed: ${describeError(done.error)}`);
+					failed(deps, done.error);
 					return false; // the cursor stays before this page (PI2)
 				}
 				// The listing moved on: the next pass sees the newer change, so keep the cursor (PI2).
@@ -156,7 +169,7 @@ export async function pull(deps: PullDeps): Promise<boolean> {
 				const clash = typeof done === 'object' && 'clash' in done ? done.clash : null;
 				if (done === 'blocked' || clash !== null) {
 					if (last !== null) state.cursor = last; // every change up to `last` is applied (PI2)
-					notify(clash === null ? describeBlocked(change, deps) : describeClash(change.path, clash));
+					problem(clash === null ? describeBlocked(change, deps) : describeClash(change.path, clash));
 					return false;
 				}
 				last = change.seq;
@@ -170,35 +183,5 @@ export async function pull(deps: PullDeps): Promise<boolean> {
 		}
 	} finally {
 		await store.flush();
-	}
-}
-
-// At most one pass at a time (PI3): a trigger during a pass gets one more pass after it, however
-// many triggers arrive, since that pass sees every change they could have.
-export class Passes {
-	private running: Promise<void> | null = null;
-	private again = false;
-
-	constructor(
-		private readonly pass: () => Promise<void>,
-		private readonly onError: (e: unknown) => void,
-	) {}
-
-	run(): Promise<void> {
-		if (this.running) {
-			this.again = true;
-			return this.running;
-		}
-		this.running = (async () => {
-			try {
-				do {
-					this.again = false;
-					await this.pass().catch(this.onError);
-				} while (this.again);
-			} finally {
-				this.running = null;
-			}
-		})();
-		return this.running;
 	}
 }

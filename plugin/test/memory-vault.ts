@@ -14,6 +14,8 @@ export class MemoryVault implements Vault {
 	folders = new Set<string>(); // they stay when emptied, as on disk
 	trashed: string[] = [];
 	reads = 0;
+	typing = new Map<string, string>(); // a note's unsaved text in an open editor
+	editorSaves: string[] = []; // each path asked about
 	private clock = 1_000;
 
 	constructor(private readonly ignoresCase = false) {}
@@ -31,6 +33,14 @@ export class MemoryVault implements Vault {
 		this.reads++;
 		const f = this.files.get(path);
 		return f ? Promise.resolve(f.data.slice(0)) : Promise.reject(new Error(`No file at ${path}`));
+	}
+
+	async saveEditors(path: string): Promise<void> {
+		this.editorSaves.push(path);
+		const typed = this.typing.get(path);
+		if (typed === undefined) return;
+		await this.write(path, bytes(typed));
+		this.typing.delete(path);
 	}
 
 	// eslint-disable-next-line @typescript-eslint/require-await -- async so that a refused name rejects, as Obsidian's does

@@ -176,12 +176,13 @@ describe('a rename while another device edits the note', () => {
 test('PAT8: a refused upload keeps the old path on the server until it is accepted', async () => {
 	const { a, b } = await pair({ 'n.md': 'x', 'keep.md': 'k' });
 	a.local.rename('n.md', 'm.md');
-	for (let i = 0; i < 2; i++) {
+	for (const expected of [['PUT m.md'], []]) { // skipped from then on (PAT9)
 		const { writes, transport } = recorder((req) => (req.method === 'PUT' ? refused(413, 'too_large') : real(req)));
 		await a.pass(transport);
-		expect(writes).toEqual(['PUT m.md']);
+		expect(writes).toEqual(expected);
 	}
 	expect(await serverFiles()).toEqual({ 'n.md': 'x', 'keep.md': 'k' });
+	await a.pass(real, undefined, { manual: true });
 	await expectSynced({ 'm.md': 'x', 'keep.md': 'k' }, a, b);
 });
 
@@ -194,6 +195,7 @@ test('PAT8: a clash with an unrelated new file does not delete the only copy of 
 	await a.pass(transport);
 	expect(writes).toEqual(['PUT g.md', 'PUT f.md/new.md']);
 	expect(await serverFiles()).toEqual({ 'f.md': 'x', 'keep.md': 'k' });
+	await a.pass(real, undefined, { manual: true });
 	await expectSynced({ 'g.md': 'x', 'f.md/new.md': 'new', 'keep.md': 'k' }, a, b);
 });
 

@@ -12,6 +12,8 @@ export interface Vault {
 	list(): Promise<string[]>;
 	stat(path: string): Promise<FileStat | null>;
 	read(path: string): Promise<ArrayBuffer>;
+	// Writes typing that's still only in an open editor to the file. Rejects if that fails.
+	saveEditors(path: string): Promise<void>;
 	// Creates the file and any missing folders, or replaces its contents.
 	write(path: string, data: ArrayBuffer): Promise<void>;
 	// To Obsidian's .trash, so a removed file can still be recovered by hand. Not named trash():

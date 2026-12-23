@@ -17,14 +17,14 @@ export interface Syncd {
 
 const serverDir = fileURLToPath(new URL('../../server', import.meta.url));
 
-export async function startSyncd(): Promise<Syncd> {
+export async function startSyncd(env: Record<string, string> = {}): Promise<Syncd> {
 	const dir = mkdtempSync(join(tmpdir(), 'syncd-test-'));
 	const bin = join(dir, 'syncd');
 	execFileSync('go', ['build', '-o', bin, './cmd/syncd'], { cwd: serverDir, stdio: 'inherit' });
 
 	const token = randomBytes(32).toString('hex');
 	const proc = spawn(bin, [], {
-		env: { ...process.env, SYNC_ADDR: '127.0.0.1:0', SYNC_DB: join(dir, 'vault.db'), SYNC_TOKEN: token },
+		env: { ...process.env, SYNC_ADDR: '127.0.0.1:0', SYNC_DB: join(dir, 'vault.db'), SYNC_TOKEN: token, ...env },
 		stdio: ['ignore', 'ignore', 'pipe'],
 	});
 	const exited = new Promise<void>((resolve) => proc.once('exit', () => resolve()));

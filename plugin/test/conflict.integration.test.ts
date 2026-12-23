@@ -326,3 +326,94 @@ test('copy names use local time, not UTC', () => {
 		vi.unstubAllEnvs();
 	}
 });
+
+// PI1: typing Obsidian hasn't saved yet isn't in the file, so without saving it first the note looks
+// unchanged and the typing depends on Obsidian's merge, which drops what doesn't fit.
+describe('typing that is only in the editor', () => {
+	test.each(['before the pass', 'during the download'])('PI1: is kept as a copy when the note changed elsewhere (typed %s)', async (when) => {
+		const { phone, desktop } = await pair({ 'n.md': 'base', 'k.md': 'k' });
+		await write(desktop, 'n.md', 'theirs');
+		await desktop.pass();
+		const type = () => Promise.resolve(phone.local.typing.set('n.md', 'typed'));
+		if (when === 'before the pass') await type();
+		await phone.pass(when === 'before the pass' ? real : hook(isBlob, type));
+		// Typed before, it's seen before the comparison, so one pass is enough and nothing is "waiting".
+		if (when === 'before the pass') expect(phone.notices).toEqual([savedAs('n.md', copyOf('n'))]);
+		await expectConverged(phone, desktop, { 'n.md': 'theirs', [copyOf('n')]: 'typed', 'k.md': 'k' });
+		expect(phone.local.typing.size).toBe(0);
+	});
+
+	test('PI1: survives a conflict that only the push finds', async () => {
+		const { phone, desktop } = await pair({ 'n.md': 'base', 'k.md': 'k' });
+		await write(desktop, 'n.md', 'theirs');
+		await write(phone, 'n.md', 'mine');
+		phone.local.typing.set('n.md', 'mine, typed on');
+		await meet('push', phone, desktop);
+		await expectConverged(phone, desktop, { 'n.md': 'theirs', [copyOf('n')]: 'mine, typed on', 'k.md': 'k' });
+	});
+
+	// Typed after the copy was made, so the copy lacks it and the overwrite must not go ahead.
+	test('PI1: survives when typed while the copy is being saved', async () => {
+		const { phone, desktop } = await pair({ 'n.md': 'base', 'k.md': 'k' });
+		await write(desktop, 'n.md', 'theirs');
+		await write(phone, 'n.md', 'mine');
+		await desktop.pass();
+		const { local } = phone;
+		const save = local.write.bind(local);
+		local.write = async (path, data) => {
+			if (path === copyOf('n')) local.typing.set('n.md', 'mine, typed on');
+			await save(path, data);
+		};
+		await phone.pass();
+		local.write = save;
+		await expectConverged(phone, desktop, { 'n.md': 'theirs', [copyOf('n')]: 'mine', [copyOf('n', '.md', ' 2')]: 'mine, typed on', 'k.md': 'k' });
+	});
+
+	test('PI1: beats a delete from another device', async () => {
+		const { phone, desktop } = await pair({ 'n.md': 'base', 'k.md': 'k' });
+		await desktop.local.moveToTrash('n.md');
+		await desktop.pass();
+		phone.local.typing.set('n.md', 'typed');
+		await phone.pass();
+		expect(phone.local.trashed).toEqual([]);
+		await expectConverged(phone, desktop, { 'n.md': 'typed', 'k.md': 'k' });
+	});
+
+	test('PI1: beats a delete also when typed while the file is being compared', async () => {
+		const { phone, desktop } = await pair({ 'n.md': 'base', 'k.md': 'k' });
+		await desktop.local.moveToTrash('n.md');
+		await desktop.pass();
+		const { local } = phone;
+		const read = local.read.bind(local);
+		await phone.pass(hook(isChanges, async () => {
+			await write(phone, 'n.md', 'base'); // touched, so it's read again
+			local.read = (path) => (local.typing.set('n.md', 'typed'), read(path));
+		}));
+		local.read = read;
+		expect(local.trashed).toEqual([]);
+		await expectConverged(phone, desktop, { 'n.md': 'typed', 'k.md': 'k' });
+	});
+
+	test('PI1: stops the overwrite if it cannot be saved', async () => {
+		const { phone, desktop } = await pair({ 'n.md': 'base', 'k.md': 'k' });
+		await write(desktop, 'n.md', 'theirs');
+		await desktop.pass();
+		phone.local.saveEditors = () => Promise.reject(new Error('disk full'));
+		await expect(phone.pass()).rejects.toThrow('disk full');
+		expect(localFiles(phone)).toEqual({ 'n.md': 'base', 'k.md': 'k' });
+	});
+
+	// Saving on every pass would send half-typed notes long before the 2 s of quiet.
+	test('is left alone when the note has no incoming change', async () => {
+		const { phone, desktop } = await pair({ 'n.md': 'base', 'k.md': 'k' });
+		await write(desktop, 'k.md', 'k2');
+		await desktop.pass();
+		await write(phone, 'n.md', 'saved');
+		phone.local.typing.set('n.md', 'saved, typed on');
+		phone.local.editorSaves = [];
+		await phone.pass();
+		await phone.pass();
+		expect(new Set(phone.local.editorSaves)).toEqual(new Set(['k.md']));
+		expect(phone.local.typing.get('n.md')).toBe('saved, typed on');
+	});
+});

@@ -5,13 +5,23 @@ import type { FileStat } from './vault';
 
 export type LocalStatus = 'unchanged' | 'changed' | 'new' | 'deleted';
 
-// More local deletes than this in one pass wait for the user (PI6).
+// More local deletes than this within the window wait for the user (PI6). Not per pass: passes start
+// on their own, so files that go slowly are spread over many.
 const MAX_DELETES = 20;
+const WINDOW_MS = 10 * 60_000;
+
+// abs: a clock set back must not keep a delete recent for hours.
+export const isRecent = (at: number): boolean => Math.abs(Date.now() - at) < WINDOW_MS;
+
+// How many files this device deleted on the server within the window without asking. One that still
+// has a base is missing or back, not deleted there: its request failed, or it was restored.
+export const sentRecently = ({ recentDeletes, files }: SyncState): number =>
+	[...recentDeletes].filter(([path, at]) => isRecent(at) && !files.has(path)).length;
 
 export interface Classified {
 	status: LocalStatus;
 	stat: FileStat | null; // null when deleted
-	hash: string | null; // the current hash when known: always for unchanged and changed, sometimes for new
+	hash: string | null; // the current hash when known: always for unchanged, sometimes for new, and for changed unless skipped
 }
 
 // Changed: the current hash differs from the base. New: no base. Deleted: a base but no file.
@@ -39,18 +49,27 @@ export async function classify(
 			out.set(path, { status: 'unchanged', stat, hash: base.hash });
 			continue;
 		}
+		const skip = state.skipped.get(path);
+		if (skip?.mtime === stat.mtime && skip.size === stat.size) {
+			// Refused as it is now, so known to differ from the base. It may be huge: not read every minute.
+			out.set(path, { status: 'changed', stat, hash: null });
+			continue;
+		}
 		const hash = await sha256Hex(await vault.read(path));
 		// Only touched: remember the new stat so it isn't hashed again. The hash stays (PI5).
 		if (hash === base.hash) state.files.set(path, { hash, mtime: stat.mtime, size: stat.size });
 		out.set(path, { status: hash === base.hash ? 'unchanged' : 'changed', stat, hash });
 	}
 
-	for (const [path, reason] of state.skipped) {
-		if (reason === 'unicode_collision' && !vault.collisions.has(path)) state.skipped.delete(path);
+	for (const [path, { reason }] of state.skipped) {
+		const status = out.get(path)?.status;
+		// One the server refused is dropped once there is nothing to send: the file is gone, or matches its base.
+		const still = reason === 'unicode_collision' ? vault.collisions.has(path) : status === 'new' || status === 'changed';
+		if (!still) state.skipped.delete(path);
 	}
 	for (const [path, names] of vault.collisions) {
-		if (state.skipped.get(path) === 'unicode_collision') continue; // one notice per path
-		state.skipped.set(path, 'unicode_collision');
+		if (state.skipped.get(path)?.reason === 'unicode_collision') continue; // one notice per path
+		state.skipped.set(path, { reason: 'unicode_collision' });
 		notify(`Syncd: skipped ${names.join(', ')}: the names differ only in Unicode form. Rename all but one to sync it.`);
 	}
 
@@ -66,7 +85,7 @@ export async function classify(
 	const synced = state.files.size - (missing.length - deleted.length); // a moved file counts on neither side
 	// PI6: a vault that didn't load looks like this too, and must not wipe the server. Marked here
 	// because the pull and the uploads add bases, after which "every file" may no longer be true.
-	if (deleted.length > MAX_DELETES || deleted.length === synced || deleted.some((b) => b.held)) {
+	if (deleted.length + sentRecently(state) > MAX_DELETES || deleted.length === synced || deleted.some((b) => b.held)) {
 		for (const base of deleted) base.held = true;
 	}
 	return out;

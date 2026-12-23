@@ -1,24 +1,31 @@
-import { Notice, Plugin, PluginSettingTab, requestUrl, TFolder, type TFile, type SettingDefinitionItem, type Vault } from 'obsidian';
-import { ApiClient, describeConnection, testConnection, type Transport } from './api';
+import { Notice, Plugin, PluginSettingTab, requestUrl, TextFileView, TFolder, type TAbstractFile, type TFile, type SettingDefinitionItem, type Vault, type Workspace } from 'obsidian';
+import { ApiClient, describeConnection, givingUp, testConnection, type Transport } from './api';
 import { DataFile } from './data';
 import { MassDeleteModal } from './mass-delete-modal';
 import { SettingsStore, deviceNameError, isSettingKey, serverUrlError } from './settings';
+import { SyncStatusModal } from './sync-status-modal';
 import { MassDelete } from './sync/mass-delete';
 import { NfcVault } from './sync/nfc';
-import { Passes } from './sync/pull';
+import { Passes, PathTimers, type Run } from './sync/passes';
 import { syncPass } from './sync/push';
 import { StateStore } from './sync/state';
 import { isSyncablePath, type FileStat, type Vault as SyncVault } from './sync/vault';
 
+const INCOMPLETE = 'Set a valid server URL, device name and token first.';
+const FULL_PASS_MS = 60_000;
+
 // throw: false so a 4xx/5xx resolves and api.ts can read the error body.
-const obsidianTransport: Transport = async (req) => {
+const obsidianTransport: Transport = givingUp(async (req) => {
 	const res = await requestUrl({ ...req, throw: false });
 	return { status: res.status, body: res.arrayBuffer };
-};
+});
 
 // The engine's Vault over Obsidian's, which keeps Obsidian's file cache and events in step.
 export class ObsidianVault implements SyncVault {
-	constructor(private readonly vault: Vault) {}
+	constructor(
+		private readonly vault: Vault,
+		private readonly workspace: Workspace,
+	) {}
 
 	// getFiles() is Obsidian's index, which already leaves out dot-folders; filtered anyway so the
 	// engine only sees paths the server accepts.
@@ -33,6 +40,17 @@ export class ObsidianVault implements SyncVault {
 
 	read(path: string): Promise<ArrayBuffer> {
 		return this.vault.readBinary(this.file(path));
+	}
+
+	// Every pane, in turn: save() writes nothing for one with no unsaved typing.
+	// shortcut: an editor inside another note or a canvas isn't a pane, so its typing isn't saved, upgrade
+	// if Obsidian's public API ever lists those.
+	async saveEditors(path: string): Promise<void> {
+		const views: TextFileView[] = [];
+		this.workspace.iterateAllLeaves(({ view }) => {
+			if (view instanceof TextFileView && view.file?.path === path) views.push(view);
+		});
+		for (const view of views) await view.save();
 	}
 
 	async write(path: string, data: ArrayBuffer): Promise<void> {
@@ -93,17 +111,18 @@ export default class SyncdPlugin extends Plugin {
 	data = new DataFile(this);
 	store = new SettingsStore(this.data, this.app.secretStorage);
 	state = new StateStore(this.data, (message) => new Notice(message));
-	syncVault = new NfcVault(new ObsidianVault(this.app.vault));
+	syncVault = new NfcVault(new ObsidianVault(this.app.vault, this.app.workspace));
 	passes = new Passes(
-		() => this.pass(),
-		(e) => new Notice(`Syncd: sync failed: ${e instanceof Error ? e.message : String(e)}`),
+		(run) => this.pass(run),
+		(message) => new Notice(message),
 	);
+	pathTimers = new PathTimers(() => void this.sync(false));
 
 	modal: MassDeleteModal | null = null;
 	massDelete = new MassDelete(
-		(paths) =>
+		(paths, sent) =>
 			new Promise((resolve) => {
-				this.modal = new MassDeleteModal(this.app, paths, resolve);
+				this.modal = new MassDeleteModal(this.app, paths, sent, resolve);
 				this.modal.open();
 			}),
 		() => void this.sync(false),
@@ -114,25 +133,52 @@ export default class SyncdPlugin extends Plugin {
 		await this.state.load();
 		this.addSettingTab(new SyncdSettingTab(this));
 		this.addCommand({ id: 'sync-now', name: 'Sync now', callback: () => void this.sync(true) });
-		// After the layout is ready, so the vault's file index is loaded and the pass sees every file.
-		this.app.workspace.onLayoutReady(() => void this.sync(false));
+		this.addCommand({ id: 'show-sync-status', name: 'Show sync status', callback: () => this.showStatus() });
+		// After the layout is ready, so the vault's file index is loaded and a pass sees every file.
+		this.app.workspace.onLayoutReady(() => this.startTriggers());
+	}
+
+	// Vault events only from here on: Obsidian raises `create` for every file while it loads. The
+	// plugin's own writes raise them too, which costs one more pass that finds nothing to do.
+	private startTriggers(): void {
+		const { vault } = this.app;
+		const changed = (file: TAbstractFile) => this.pathTimers.changed(file.path);
+		this.registerEvent(vault.on('create', changed));
+		this.registerEvent(vault.on('modify', changed));
+		this.registerEvent(vault.on('delete', changed));
+		this.registerEvent(vault.on('rename', changed));
+		this.registerInterval(window.setInterval(() => void this.sync(false), FULL_PASS_MS));
+		// The app coming back to the foreground: Obsidian's own mobile code listens to this too.
+		this.registerDomEvent(window.document, 'visibilitychange', () => {
+			if (window.document.visibilityState === 'visible') void this.sync(false);
+		});
+		void this.sync(false);
+	}
+
+	private showStatus(): void {
+		new SyncStatusModal(this.app, {
+			lastSuccess: this.passes.lastSuccess,
+			problems: this.store.connection() ? [...this.passes.problems.values()] : [INCOMPLETE],
+			skipped: this.state.state.skipped,
+		}).open();
 	}
 
 	// Sync doesn't start until the settings are complete; only "Sync now" says so.
 	private sync(manual: boolean): Promise<void> {
 		if (!this.store.connection()) {
-			if (manual) new Notice('Set a valid server URL, device name and token first.');
+			if (manual) new Notice(INCOMPLETE);
 			return Promise.resolve();
 		}
 		if (manual) this.massDelete.askAgain();
-		return this.passes.run();
+		return this.passes.run(manual);
 	}
 
-	private async pass(): Promise<void> {
+	private async pass(run: Run): Promise<boolean> {
 		const conn = this.store.connection(); // read per pass, so a settings change applies next time
-		if (!conn) return;
+		if (!conn) return false;
 		const notify = (message: string) => new Notice(message);
-		await syncPass({
+		return syncPass({
+			...run,
 			api: new ApiClient(obsidianTransport, conn),
 			vault: this.syncVault,
 			store: this.state,
@@ -143,6 +189,7 @@ export default class SyncdPlugin extends Plugin {
 	}
 
 	onunload(): void {
+		this.pathTimers.stop();
 		this.modal?.close(); // a reloaded plugin asks again, and two dialogs must never be open (PI6)
 		void this.state.flush();
 	}
@@ -186,7 +233,7 @@ class SyncdSettingTab extends PluginSettingTab {
 	private async test(): Promise<void> {
 		const conn = this.plugin.store.connection();
 		if (!conn) {
-			new Notice('Set a valid server URL, device name and token first.');
+			new Notice(INCOMPLETE);
 			return;
 		}
 		new Notice(describeConnection(await testConnection(obsidianTransport, conn)));

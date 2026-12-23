@@ -21,6 +21,18 @@ const text = (res: HttpResponse): string => new TextDecoder().decode(res.body);
 // Rejects only when no response arrived (DNS, refused connection, TLS); any status resolves.
 export type Transport = (request: HttpRequest) => Promise<HttpResponse>;
 
+const GIVE_UP_MS = 5 * 60_000;
+
+// requestUrl has no timeout, and one request that never settles would block every later pass (PI3). It
+// can't be aborted either, so its answer is ignored if it comes after all.
+// shortcut: a file that takes longer than this to send or fetch never syncs, upgrade to a limit that
+// grows with its size if that's ever seen in practice.
+export const givingUp = (transport: Transport): Transport => (req) =>
+	new Promise((resolve, reject) => {
+		const timer = window.setTimeout(() => reject(new Error('no answer within 5 minutes')), GIVE_UP_MS);
+		void transport(req).then(resolve, reject).finally(() => window.clearTimeout(timer));
+	});
+
 export interface Connection {
 	serverUrl: string;
 	deviceName: string;
