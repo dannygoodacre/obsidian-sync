@@ -229,8 +229,15 @@ The two steps aren't atomic. If the second fails, the next pass does it. If anot
 - Changes made on the server arrived by the startup pass on Linux and by "Sync now" on iOS. On Linux, the file deleted on the server was intact in the vault's `.trash`.
 - With a local edit to a file that had also changed on the server, iOS applied the change before it, then stopped without requesting the server's version. Once the edit was undone, the next pass applied that file and the one after it (PI1, PI2).
 
-**Still to check** on the iPhone, with the next release:
-- That `visibilitychange` fires when the app returns to the foreground on iOS, and starts a pass (#55). It was chosen from Obsidian's own code (§4) and hasn't been tried on a device.
+**Checked in P3** (2026-12-22 and 2026-12-23, Syncd 0.3.0 to 0.6.0 on Linux and iOS, against a `syncd` served over Tailscale). After each round of 0.5.0 and 0.6.0, the files on Linux matched the server's hashes:
+- **Push:** creates, edits and deletes went both ways, including an empty note and a photo.
+- **Mass deletes (PI6):** with 30 notes deleted 3 s apart on Linux, exactly 20 deletes were sent before the dialog opened. **Restore** brought back the one file it listed, a second dialog covered the other nine, and after **Delete** the next ordinary delete asked nothing.
+- **Conflicts:** edits on both devices, and an edit against a delete, kept both versions. When another version arrived while a note was being typed in, on both devices, the text typed after the last upload was in the conflict copy (PI1).
+- **Renames:** case-only renames of a note and a folder arrived in both directions, and a move of 25 notes asked nothing. iOS also applied a file turned into a folder, and back.
+- **Triggers:** returning to the app on iOS started a pass at once, 30 s before the 60 s timer was due, so `visibilitychange` fires there. Edits made offline on iOS went up without "Sync now" after reconnecting.
+- **Skipped files:** iOS got the server's `413` for a photo over the limit, went on with the other files, and didn't send it again until "Sync now".
+
+Not seen on a device: giving up on a request after 5 minutes (§5). Only the automated tests cover it.
 
 ## 10. Project layout
 
@@ -261,7 +268,7 @@ Each milestone ends with every acceptance test for it passing.
 
 - [x] **P1: Scaffold.** Project, CI, settings, Test connection, release pipeline, and a BRAT install on Linux and iPhone. Records what P1 checked in §9.
 - [x] **P2: Pull.** Local state, the pull half of §5 for a device with no local changes, and first link into an empty vault.
-- [ ] **P3: Push.** Triggers, the push half of §5, conflicts, renames and skipped files.
+- [x] **P3: Push.** Triggers, the push half of §5, conflicts, renames and skipped files.
 - [ ] **P4: First link and hardening.** §7 reconciliation (including an epoch change), the deleted-elsewhere modal, and syncing the real vault between the desktop and the iPhone.
 
 ## 13. Acceptance tests
