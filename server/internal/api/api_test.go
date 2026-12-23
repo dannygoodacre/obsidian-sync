@@ -297,10 +297,11 @@ func TestChanges_HTTP_Paging(t *testing.T) { // AT9
 		t.Errorf("row 4 = %+v, want the tombstone %+v", all[3], want)
 	}
 
-	// A since at or past the latest seq returns nothing, and next stays at since.
+	// A since at or past the latest seq returns nothing. next is the latest seq, so a cursor from before
+	// a restore gets next < since (AT20).
 	for _, s := range []int64{6, 99} {
 		resp, body := call(t, srv, "GET", fmt.Sprintf("/v1/changes?since=%d&limit=2", s), "")
-		if want := fmt.Sprintf(`{"changes":[],"next":%d,"more":false}`, s) + "\n"; resp.StatusCode != http.StatusOK || withoutEpoch(body) != want {
+		if want := `{"changes":[],"next":6,"more":false}` + "\n"; resp.StatusCode != http.StatusOK || withoutEpoch(body) != want {
 			t.Errorf("since %d: %d %s, want 200 %s", s, resp.StatusCode, body, want)
 		}
 	}
