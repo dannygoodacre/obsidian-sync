@@ -4,6 +4,7 @@
 import { ApiClient, type Transport } from '../src/api';
 import { DataFile } from '../src/data';
 import { COMBINE_WAITING, Combine, type CombineQuestion } from '../src/sync/combine';
+import { DeletedElsewhere, type Choice } from '../src/sync/deleted-elsewhere';
 import { MassDelete, type Answer } from '../src/sync/mass-delete';
 import { NfcVault } from '../src/sync/nfc';
 import { Passes, type Run } from '../src/sync/passes';
@@ -23,12 +24,21 @@ export function deviceOn(syncd: Syncd, local = new MemoryVault(), name = 'phone'
 	const start = () => {
 		const asked: { paths: string[]; sent: number; answer: (a: Answer) => Promise<void> }[] = [];
 		const combineAsked: { question: CombineQuestion; answer: (yes: boolean) => Promise<unknown> }[] = [];
+		const elsewhereAsked: { paths: string[]; answer: (choices: Record<string, Choice>) => Promise<unknown> }[] = [];
 		const passesAsked = { count: 0 };
 		return {
 			store: new StateStore(new DataFile({ loadData: () => Promise.resolve(raw.saved), saveData: (d) => Promise.resolve(void (raw.saved = structuredClone(d))) }), () => undefined),
 			asked, // each dialog shown, with a way to answer it
 			passesAsked, // how often an answer triggered a pass; tests run that pass themselves
 			combineAsked,
+			elsewhereAsked,
+			deletedElsewhere: new DeletedElsewhere(
+				(paths) =>
+					new Promise((resolve) => {
+						elsewhereAsked.push({ paths, answer: (choices) => (resolve(new Map(Object.entries(choices))), later()) });
+					}),
+				() => passesAsked.count++,
+			),
 			combine: new Combine(
 				(question) =>
 					new Promise((resolve) => {
@@ -84,6 +94,7 @@ export function deviceOn(syncd: Syncd, local = new MemoryVault(), name = 'phone'
 				limit,
 				massDelete: dev.massDelete,
 				combine: dev.combine,
+				deletedElsewhere: dev.deletedElsewhere,
 			}),
 	};
 	return dev;

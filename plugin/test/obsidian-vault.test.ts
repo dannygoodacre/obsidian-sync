@@ -4,7 +4,7 @@ import type { Vault, Workspace } from 'obsidian';
 // The package has types only, so main.ts needs stand-ins for the classes it extends or checks.
 vi.mock('obsidian', () => {
 	const stub = () => class {};
-	return { Modal: stub(), Notice: stub(), Plugin: stub(), PluginSettingTab: stub(), Setting: stub(), TextFileView: stub(), TFolder: stub(), requestUrl: undefined };
+	return { ButtonComponent: stub(), Modal: stub(), Notice: stub(), Plugin: stub(), PluginSettingTab: stub(), Setting: stub(), TextFileView: stub(), TFolder: stub(), requestUrl: undefined };
 });
 
 const { ObsidianVault } = await import('../src/main');

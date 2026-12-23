@@ -6,7 +6,7 @@ import { bytes } from './memory-vault';
 // main.ts's wiring, on stand-ins for the parts of Obsidian it uses: which events and timers start a
 // pass, and what the user sees.
 
-const shown = vi.hoisted(() => ({ notices: [] as string[], dialog: [] as string[], buttons: new Map<string, () => void>() }));
+const shown = vi.hoisted(() => ({ notices: [] as string[], dialog: [] as string[], buttons: new Map<string, () => void>(), dropdowns: new Map<string, { getValue(): string; setValue(v: string): unknown }>() }));
 
 vi.mock('obsidian', () => {
 	class Component {
@@ -32,20 +32,31 @@ vi.mock('obsidian', () => {
 		onClose() {}
 		close() { this.onClose(); }
 		contentEl = { createEl: (_: string, o?: { text: string }) => { if (o) shown.dialog.push(o.text); return this.contentEl; }, empty: () => undefined };
+		modalEl = { addClass: () => undefined, createDiv: () => undefined };
 		setTitle(t: string) { shown.dialog.push(t); }
 		onOpen() {}
 		open() { this.onOpen(); }
 	}
+	class ButtonComponent {
+		private label = '';
+		setButtonText(t: string) { this.label = t; return this; }
+		setCta() { return this; }
+		setDestructive() { return this; }
+		onClick(f: () => void) { shown.buttons.set(this.label, f); return this; }
+	}
 	class Setting {
-		addButton(build: (b: unknown) => unknown) {
-			let label = '';
-			const b = { setButtonText: (t: string) => ((label = t), b), setCta: () => b, setDestructive: () => b, onClick: (f: () => void) => (shown.buttons.set(label, f), b) };
-			build(b);
+		nameEl = { addClass: () => undefined };
+		setName() { return this; }
+		addButton(build: (b: unknown) => unknown) { build(new ButtonComponent()); return this; }
+		addDropdown(build: (d: unknown) => unknown) {
+			let value = '';
+			const d = { addOptions: () => d, getValue: () => value, setValue: (v: string) => ((value = v), d), selectEl: { setAttribute: (_: string, label: string) => shown.dropdowns.set(label, d) } };
+			build(d);
 			return this;
 		}
 	}
 	const stub = () => class {};
-	return { Modal, Plugin: Component, Notice: class { constructor(m: string) { shown.notices.push(m); } }, PluginSettingTab: stub(), Setting: Setting, TextFileView: stub(), TFolder: stub(), requestUrl: (r: { url: string }) => request(r) };
+	return { ButtonComponent, Modal, Plugin: Component, Notice: class { constructor(m: string) { shown.notices.push(m); } }, PluginSettingTab: stub(), Setting: Setting, TextFileView: stub(), TFolder: stub(), requestUrl: (r: { url: string }) => request(r) };
 });
 
 const { default: SyncdPlugin } = await import('../src/main');
@@ -65,6 +76,7 @@ beforeEach(() => {
 	vi.stubGlobal('document', doc);
 	shown.notices.length = 0;
 	shown.dialog.length = 0;
+	shown.dropdowns.clear();
 	listings = 0;
 	changes = [];
 	request = (r) => {
@@ -108,15 +120,23 @@ function fakeApp() {
 				listeners.set(event, all.add(f));
 				return () => all.delete(f);
 			},
-			adapter: { stat: () => Promise.resolve(null) },
+			adapter: {
+				stat: () => Promise.resolve(null),
+				trashLocal: (path: string) => {
+					files.delete(path);
+					raise('delete', path);
+					return Promise.resolve();
+				},
+			},
 		},
 	};
 	return { app, raise, ready: () => ready(), listening: () => [...listeners.values()].some((s) => s.size > 0) };
 }
 
-async function start() {
+async function start(sync?: unknown) {
 	const fake = fakeApp();
-	const plugin = new (SyncdPlugin as unknown as new (app: unknown) => InstanceType<typeof SyncdPlugin> & { commands: Map<string, () => void>; saves: number; unload(): void })(fake.app);
+	const plugin = new (SyncdPlugin as unknown as new (app: unknown) => InstanceType<typeof SyncdPlugin> & { commands: Map<string, () => void>; saves: number; saved: unknown; unload(): void })(fake.app);
+	if (sync !== undefined) plugin.saved = { ...(plugin.saved as object), sync };
 	await plugin.onload();
 	return { ...fake, plugin };
 }
@@ -295,7 +315,7 @@ test('PAT16: the combine dialog opens once, again on "Sync now", and "Combine" s
 	expect(plugin.state.state.linked).toBe(true);
 	expect(plugin.state.state.files.has('n.md')).toBe(true);
 	plugin.commands.get('show-sync-status')?.();
-	expect(shown.dialog.slice(-2)).toEqual(['Deleted on another device but still here, so not synced:', 'mine.md']);
+	expect(shown.dialog.slice(-2)).toEqual(['Deleted on another device but still here. Not synced until you choose what to do with them, and "Sync now" asks again:', 'mine.md']);
 });
 
 test('unloading closes the combine dialog without agreeing', async () => {
@@ -309,4 +329,82 @@ test('unloading closes the combine dialog without agreeing', async () => {
 	expect(close).toHaveBeenCalled();
 	await settled(plugin);
 	expect(plugin.state.state.epoch).toBeNull();
+});
+
+// data.json as 0.7.0 left it on a device that already has such files.
+const from070 = (...paths: string[]) => ({
+	epoch: 'a'.repeat(32), cursor: 3, linked: true, deletedElsewhere: paths, files: {}, skipped: {}, recentDeletes: {},
+});
+
+test('PAT12: files 0.7.0 listed as deleted elsewhere are asked about once, again on "Sync now", and "Apply" starts a pass', async () => {
+	const { app, plugin, ready } = await start(from070('a.md', 'b.md'));
+	for (const p of ['a.md', 'b.md']) await app.vault.createBinary(p, bytes(p));
+	const opened = () => shown.dialog.filter((t) => t === 'Deleted on another device').length;
+	const minute = async () => {
+		vi.advanceTimersByTime(60_000);
+		await settled(plugin);
+	};
+	const syncNow = async () => {
+		plugin.commands.get('sync-now')?.();
+		await settled(plugin);
+	};
+	const local = () => app.vault.getFiles().map((f) => f.path);
+	const choice = (path: string) => shown.dropdowns.get(`What to do with ${path}`) ?? expect.fail(`no named dropdown for ${path}`);
+	ready();
+	await settled(plugin);
+	const { saves } = plugin;
+	await minute();
+	expect(opened()).toBe(1);
+	expect(plugin.passes.lastSuccess).not.toBeNull();
+	expect(choice('a.md').getValue()).toBe('later');
+
+	shown.buttons.get('Delete all')?.();
+	expect(choice('b.md').getValue()).toBe('delete');
+	plugin.deletedElsewhereModal?.close(); // not by "Apply", so what was picked doesn't count
+	await minute();
+	await minute();
+	expect(opened()).toBe(1);
+	expect(plugin.saves).toBe(saves); // idle passes don't rewrite data.json
+	expect(local()).toEqual(['a.md', 'b.md']);
+
+	await syncNow();
+	expect(opened()).toBe(2);
+	const before = listings;
+	shown.buttons.get('Apply')?.(); // all still on "Decide later"
+	await new Promise((r) => setImmediate(r));
+	await settled(plugin);
+	expect(listings).toBe(before);
+	await minute();
+	expect(opened()).toBe(2);
+
+	await syncNow();
+	shown.buttons.get('Keep all')?.();
+	expect(choice('a.md').getValue()).toBe('keep');
+	shown.buttons.get('Delete all')?.();
+	choice('a.md').setValue('later');
+	shown.buttons.get('Apply')?.();
+	await new Promise((r) => setImmediate(r));
+	await settled(plugin);
+	expect(local()).toEqual(['a.md']);
+	expect(plugin.state.state.deletedElsewhere).toEqual(new Set(['a.md']));
+	const passes = listings;
+	for (let i = 0; i < 5; i++) {
+		vi.advanceTimersByTime(2000);
+		await settled(plugin);
+	}
+	expect(listings).toBe(passes + 1); // the plugin's own trashing raises an event, and that's all
+});
+
+test('unloading closes the deleted-elsewhere dialog without an answer', async () => {
+	const { app, plugin, ready } = await start(from070('a.md'));
+	await app.vault.createBinary('a.md', bytes('a'));
+	ready();
+	await settled(plugin);
+	shown.buttons.get('Delete all')?.();
+	const close = vi.spyOn(plugin.deletedElsewhereModal ?? expect.fail('no dialog'), 'close');
+	plugin.unload();
+	expect(close).toHaveBeenCalled();
+	await new Promise((r) => setImmediate(r));
+	await settled(plugin);
+	expect(app.vault.getFiles()).toHaveLength(1);
 });

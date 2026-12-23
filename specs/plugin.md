@@ -192,9 +192,16 @@ On a first link (no saved epoch), a different epoch (a restored server, or anoth
 
 **When it finishes** (2026-12-23), once a pull and a push have both got to the end, one notice says how many files were downloaded, uploaded and saved as conflict copies, and how many are on the list below. A conflict counts as a download, a copy and, when the copy is sent, an upload. The counts are saved, so they go on after a restart.
 
-**Deleted elsewhere, until #57 adds its modal** (2026-12-23). A listed file is left as it is and isn't uploaded, also when it's edited, and the rest of the sync carries on. The cursor passes the tombstone, so the path is saved in `deletedElsewhere` (§3). "Show sync status" lists these files. A path leaves the list when its local file is gone, or when the server has a live file there again; then the normal rules apply.
+**Deleted elsewhere** (2026-12-23). A listed file is left as it is and isn't uploaded, also when it's edited, and the rest of the sync carries on. The cursor passes the tombstone, so the path is saved in `deletedElsewhere` (§3). "Show sync status" lists these files. A path leaves the list when the user has decided, when its local file is gone, or when the server has a live file there again; then the normal rules apply.
 
-The **deleted elsewhere** list is one modal. Each file gets "delete here" (Obsidian's trash) or "keep and upload", plus "do the same for all". Sync carries on for other paths while the modal is open; listed paths wait for an answer.
+**Asking about them: choose, then Apply** (2026-12-23). One dialog lists every such file, each with a choice of "Decide later" (where every file starts), "Keep and upload" or "Delete here". "Keep all" and "Delete all" set every file's choice, but nothing happens until "Apply". Files left on "Decide later" stay on the list.
+
+- The dialog opens by itself when a pass finds files on the list. The pass doesn't wait for it (PI3), so other paths keep syncing, and there is never more than one.
+- Closing it, or applying with files left on "Decide later", means not now for those files: they come back on "Sync now" or plugin load, not on every pass. If another file has to be asked about before that, the dialog again lists every file that waits.
+- **Keep and upload** makes it an ordinary new file, as it is by then, and the next pass creates it on the server.
+- **Delete here** moves it to Obsidian's `.trash` and sends nothing to the server. The file has no base, so it isn't a local delete and doesn't count towards a mass delete (PI6).
+- An answer covers only the files that were shown, as they were when shown. If a file was edited after the dialog opened, typing in an open pane included, "Delete here" doesn't touch it and the user is asked again (PI1). If the server has a live file at the path again when the answer is applied, the normal rules apply instead. If the file is gone, there is nothing to do.
+- "Apply" starts a pass, and the answers are carried out in it, after its pull. They aren't saved: after a restart before that, the files are still on the list and the user is asked again. If a file can't be moved to `.trash`, it stays on the list and is asked about again.
 
 ## 8. Renames
 
@@ -246,6 +253,7 @@ plugin/manifest.json        Obsidian manifest; version bumped by release-please
 plugin/src/main.ts          Plugin entry: settings tab, triggers, Obsidian Vault adapter
 plugin/src/mass-delete-modal.ts  The mass-delete dialog
 plugin/src/combine-modal.ts  The dialog that asks before combining
+plugin/src/deleted-elsewhere-modal.ts  The dialog for files deleted on another device
 plugin/src/sync-status-modal.ts  The "Show sync status" dialog
 plugin/src/sync/            Engine: passes, pull, push, conflicts, reconciliation (no Obsidian imports)
 plugin/src/api.ts           Typed client for api.md over requestUrl
@@ -255,7 +263,7 @@ plugin/test/                Vitest: unit tests on the in-memory vault, integrati
 
 ## 11. Invariants
 
-- **PI1.** The plugin never overwrites, trashes or deletes local content that isn't already on the server. A changed file is saved as a conflict copy or pushed first. Typing in an open pane counts as local content, and is saved to the file before the plugin decides (2026-12-22).
+- **PI1.** The plugin never overwrites, trashes or deletes local content that isn't already on the server, except a file the user chose to delete in the deleted-elsewhere dialog, in the version they were shown (§7, 2026-12-23). A changed file is saved as a conflict copy or pushed first. Typing in an open pane counts as local content, and is saved to the file before the plugin decides (2026-12-22).
 - **PI2.** `cursor` advances only after every change up to it has been applied and the state saved.
 - **PI3.** At most one sync pass runs at a time.
 - **PI4.** The token is stored only in `app.secretStorage` and is never logged or shown.
@@ -286,7 +294,7 @@ Given / When / Then, against a real `syncd`. Each becomes at least one test, whi
 - **PAT9. Skipped:** a file over `SYNC_MAX_BYTES` is skipped with a notice, and every other file still syncs.
 - **PAT10. First link:** given different files on device and server, reconciliation applies §7's table and loses no content.
 - **PAT11. Epoch change:** given a server restored with a new epoch, the next pass reconciles, once the user agrees (PAT16, 2026-12-23), instead of trusting the cursor, and no local edit is lost.
-- **PAT12. Deleted elsewhere:** given a local file whose path is tombstoned, first link lists it in the modal and changes nothing until the user answers.
+- **PAT12. Deleted elsewhere:** given a local file whose path is tombstoned, first link lists it in the modal and changes nothing until the user answers. "Keep and upload" creates it on the server, "Delete here" moves it to `.trash` without a request to the server, and a file left on "Decide later" stays as it is and is asked about again only on "Sync now" or plugin load. A file edited since it was shown isn't deleted (2026-12-23).
 - **PAT13. Mass delete:** given more than 20 synced files, or all of them, missing locally, a pass deletes nothing on the server, still syncs everything else, and asks. If they go missing over several passes within 10 minutes, at most 20 are deleted before it asks, also across a restart (2026-12-22). Confirming deletes only the listed files that are still missing; restoring brings them back; closing the dialog keeps the deletes held.
 - **PAT14. New file over a tombstone:** given a device that has finished its first link, a new local file at a path another device deleted is kept and pushed as a create.
 - **PAT15. Big move:** given more than 20 files moved, a pass moves them all on the server and asks nothing, also when it's interrupted and continued by the next pass or after a restart. Real deletes in the same pass are still counted and asked about.
