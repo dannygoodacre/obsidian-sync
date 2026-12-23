@@ -185,7 +185,7 @@ Don't use `sqlite3 .backup`: under steady writes it can restart indefinitely, an
 4. Start syncd: `sudo systemctl start syncd`.
 
 > [!WARNING]
-> Don't skip step 3. Without a new epoch, devices can't tell that the server was restored, and silently miss edits, because their cursor is ahead of the server's seq.
+> Don't skip step 3. Without a new epoch, a device can tell that the server was restored only while its cursor is ahead of the server's seq. Usually that's just the first device to sync, and the others silently miss edits. If you forgot it, stop syncd, do step 3 and start it again: every device then asks.
 
 Anything written after the backup is gone from the server, but not from your devices. At its next sync, each device sees the new epoch and asks before it combines its files with the server's. Nothing syncs on that device until you choose **Combine**; "Sync now" asks again if you closed the dialog. Then:
 

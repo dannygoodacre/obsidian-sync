@@ -347,8 +347,11 @@ func (s *Store) Delete(ctx context.Context, path, device, baseHash string) (int6
 }
 
 // Changes returns up to limit rows with seq > since, ascending, and the vault epoch.
-// next is the last returned seq (or since if none); more is true if rows remain.
+// next is the last returned seq, or since if there are none; more is true if rows remain.
+// If since is past the latest seq, next is the latest seq: only a restore without a new epoch does that,
+// and next < since is how the client finds out (AT20).
 // The epoch and rows can be read separately: the epoch only changes while syncd is stopped (I10).
+// So can the seq, read first: a write in between can only make it too low for rows that are then returned.
 // shortcut: no test can show the two reads are consistent, because nothing changes the epoch while
 // syncd runs; if anything ever does (a restore endpoint, say), read both in one statement or read transaction.
 func (s *Store) Changes(ctx context.Context, since int64, limit int) (changes []Change, next int64, more bool, epoch string, err error) {
@@ -356,8 +359,9 @@ func (s *Store) Changes(ctx context.Context, since int64, limit int) (changes []
 		return nil, 0, false, "", fmt.Errorf("changes: limit must be positive, got %d", limit)
 	}
 
-	if err = s.db.QueryRowContext(ctx, "SELECT epoch FROM meta WHERE id = 1").Scan(&epoch); err != nil {
-		return nil, since, false, "", fmt.Errorf("changes since %d: epoch: %w", since, err)
+	var latest int64
+	if err = s.db.QueryRowContext(ctx, "SELECT epoch, seq FROM meta WHERE id = 1").Scan(&epoch, &latest); err != nil {
+		return nil, since, false, "", fmt.Errorf("changes since %d: meta: %w", since, err)
 	}
 
 	// Fetch one extra row to learn whether more remain, without a second query.
@@ -385,7 +389,7 @@ func (s *Store) Changes(ctx context.Context, since int64, limit int) (changes []
 		changes = changes[:limit]
 	}
 
-	next = since
+	next = min(since, latest)
 	if len(changes) > 0 {
 		next = changes[len(changes)-1].Seq
 	}
