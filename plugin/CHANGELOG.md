@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.6.0](https://github.com/dannygoodacre/obsidian-syncd/compare/0.5.0...0.6.0) (2026-12-23)
+
+
+### Features
+
+* **plugin:** sync automatically, and list the files the server refuses ([#81](https://github.com/dannygoodacre/obsidian-syncd/issues/81)) ([a4fe379](https://github.com/dannygoodacre/obsidian-syncd/commit/a4fe379d23eeb8059e9282040f85889c4132913225646ffd11eb17a8f14aadc0))
+
 ## [0.5.0](https://github.com/dannygoodacre/obsidian-syncd/compare/0.4.0...0.5.0) (2026-12-22)
 
 
