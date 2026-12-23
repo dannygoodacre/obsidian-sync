@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.7.0](https://github.com/dannygoodacre/obsidian-syncd/compare/0.6.0...0.7.0) (2026-12-23)
+
+
+### Features
+
+* **plugin:** combine a device's notes with the server's on first link or after a restore ([#84](https://github.com/dannygoodacre/obsidian-syncd/issues/84)) ([ceb1bc1](https://github.com/dannygoodacre/obsidian-syncd/commit/ceb1bc1e9e2e715a6efd84e17ac3e57fdfc031bca9d60f43d89cd0e5abc62519))
+
 ## [0.6.0](https://github.com/dannygoodacre/obsidian-syncd/compare/0.5.0...0.6.0) (2026-12-23)
 
 
