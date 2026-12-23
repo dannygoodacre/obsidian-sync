@@ -183,6 +183,7 @@ Given / When / Then. Each becomes at least one Go test, which cites the test's I
 - **AT17. GC schedule:** GC runs once at start, then on every tick. A failing run is logged and doesn't stop later runs. After the context is cancelled, the loop returns and no further run starts.
 - **AT18. Graceful shutdown:** given an in-flight request when shutdown starts, it completes with its normal response, new connections are refused, and the store is closed after it. Given a request still running when the timeout expires, shutdown still completes and closes the store.
 - **AT19. Epoch:** given a DB that was restored and had its epoch changed with the README line, `GET /v1/changes` returns the new epoch. Given any number of writes, deletes, GC runs and restarts without a restore, the epoch doesn't change.
+- **AT20. Cursor past the end:** given a DB that was restored without a new epoch, `GET /v1/changes` with a `since` above its latest seq returns no changes and `next` equal to that latest seq, so `next < since`. Given a `since` equal to the latest seq, `next` is `since`.
 
 ## 10. Decisions log
 
