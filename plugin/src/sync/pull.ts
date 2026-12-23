@@ -23,12 +23,12 @@ export interface PullDeps {
 	limit?: number; // page size; the server's default when unset
 }
 
-const sameStat = (a: FileStat | null, b: FileStat | null): boolean =>
+export const sameStat = (a: FileStat | null, b: FileStat | null): boolean =>
 	a === b || (a !== null && b !== null && a.mtime === b.mtime && a.size === b.size);
 
 // The file as it is with any unsaved typing in it. Without that, a note open in an editor looks unchanged,
 // and Obsidian then merges the typing into the new content, dropping what doesn't fit (PI1).
-async function statWithTyping(vault: Vault, path: string): Promise<FileStat | null> {
+export async function statWithTyping(vault: Vault, path: string): Promise<FileStat | null> {
 	await vault.saveEditors(path);
 	return vault.stat(path);
 }

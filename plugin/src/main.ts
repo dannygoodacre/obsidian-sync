@@ -2,10 +2,12 @@ import { Notice, Plugin, PluginSettingTab, requestUrl, TextFileView, TFolder, ty
 import { ApiClient, describeConnection, givingUp, testConnection, type Transport } from './api';
 import { CombineModal } from './combine-modal';
 import { DataFile } from './data';
+import { DeletedElsewhereModal } from './deleted-elsewhere-modal';
 import { MassDeleteModal } from './mass-delete-modal';
 import { SettingsStore, deviceNameError, isSettingKey, serverUrlError } from './settings';
 import { SyncStatusModal } from './sync-status-modal';
 import { Combine } from './sync/combine';
+import { DeletedElsewhere } from './sync/deleted-elsewhere';
 import { MassDelete } from './sync/mass-delete';
 import { NfcVault } from './sync/nfc';
 import { Passes, PathTimers, type Run } from './sync/passes';
@@ -140,6 +142,16 @@ export default class SyncdPlugin extends Plugin {
 		() => void this.sync(false),
 	);
 
+	deletedElsewhereModal: DeletedElsewhereModal | null = null;
+	deletedElsewhere = new DeletedElsewhere(
+		(paths) =>
+			new Promise((resolve) => {
+				this.deletedElsewhereModal = new DeletedElsewhereModal(this.app, paths, resolve);
+				this.deletedElsewhereModal.open();
+			}),
+		() => void this.sync(false),
+	);
+
 	async onload(): Promise<void> {
 		await this.store.load();
 		await this.state.load();
@@ -185,6 +197,7 @@ export default class SyncdPlugin extends Plugin {
 		if (manual) {
 			this.massDelete.askAgain();
 			this.combine.askAgain();
+			this.deletedElsewhere.askAgain();
 		}
 		return this.passes.run(manual);
 	}
@@ -202,6 +215,7 @@ export default class SyncdPlugin extends Plugin {
 			device: conn.deviceName,
 			massDelete: this.massDelete,
 			combine: this.combine,
+			deletedElsewhere: this.deletedElsewhere,
 		});
 	}
 
@@ -209,6 +223,7 @@ export default class SyncdPlugin extends Plugin {
 		this.pathTimers.stop();
 		this.modal?.close(); // a reloaded plugin asks again, and two dialogs must never be open (PI6)
 		this.combineModal?.close();
+		this.deletedElsewhereModal?.close();
 		void this.state.flush();
 	}
 }

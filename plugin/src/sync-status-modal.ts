@@ -28,7 +28,7 @@ export class SyncStatusModal extends Modal {
 			skipped.size === 0 ? 'No skipped files.' : 'Skipped files, which are not synced:',
 			[...skipped].map(([path, { reason }]) => `${path}: ${describeSkip(reason)}`),
 		);
-		if (deletedElsewhere.size > 0) this.list('Deleted on another device but still here, so not synced:', [...deletedElsewhere]);
+		if (deletedElsewhere.size > 0) this.list('Deleted on another device but still here. Not synced until you choose what to do with them, and "Sync now" asks again:', [...deletedElsewhere]);
 	}
 
 	onClose(): void {

@@ -192,7 +192,7 @@ Anything written after the backup is gone from the server, but not from your dev
 - Files that only one side has are copied to the other.
 - Where the two differ, the server's version keeps the name, and the device's is saved beside it as a conflict copy.
 - Files you deleted after the backup come back, since the restored server still has them.
-- Files the restored server has recorded as deleted stay on the device but aren't synced. "Show sync status" lists them.
+- Files the restored server has recorded as deleted stay on the device but aren't synced until you choose, in a second dialog, to keep and upload them or delete them there. "Show sync status" lists the ones that wait.
 
 This needs a plugin newer than 0.6.0. With 0.6.0 or older, sync pauses after a restore.
 

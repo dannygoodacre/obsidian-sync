@@ -4,6 +4,7 @@ import { describeError, type ApiClient, type ApiError, type WriteResult } from '
 import { clashingWith } from './clash';
 import { classify, isRecent, sentRecently } from './classify';
 import { describeCombined } from './combine';
+import type { DeletedElsewhere } from './deleted-elsewhere';
 import { sha256Hex } from './hash';
 import type { MassDelete } from './mass-delete';
 import { describeClash, download, failed, pull, type PullDeps } from './pull';
@@ -12,6 +13,7 @@ import { describeSkip, type SkipReason, type SyncState } from './state';
 export interface SyncDeps extends PullDeps {
 	api: Pick<ApiClient, 'changes' | 'blob' | 'put' | 'delete'>;
 	massDelete: MassDelete;
+	deletedElsewhere: DeletedElsewhere;
 	manual: boolean; // "Sync now": sends skipped files again
 }
 
@@ -128,6 +130,7 @@ async function push(deps: SyncDeps): Promise<boolean> {
 	try {
 		const local = await classify(vault, store.state, notify); // again: the pull changed files and bases
 		massDelete.keepOnly(isHeld); // classify has just unheld every file that's back
+		await deps.deletedElsewhere.settle(vault, store, local);
 
 		const edited: string[] = [];
 		const deletes: string[] = [];

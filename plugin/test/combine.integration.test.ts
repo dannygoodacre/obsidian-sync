@@ -44,15 +44,6 @@ async function listing() {
 	return (await res.json()) as { changes: Change[]; next: number; epoch: string };
 }
 
-// syncd answers a cursor past its end with next = since, so no real one ever sends next < since. The
-// client rule in api.md still asks for it, so this gives such an answer.
-const rewinding: Transport = async (req) => {
-	const res = await real(req);
-	const { next } = await listing();
-	if (!req.url.includes('/v1/changes') || Number(new URL(req.url).searchParams.get('since')) <= next) return res;
-	return { ...res, body: bytes(JSON.stringify({ ...(JSON.parse(text(res.body)) as object), next })) };
-};
-
 async function serverFiles(): Promise<Files> {
 	const auth = { headers: { Authorization: `Bearer ${syncd.token}` } };
 	const { changes } = await listing();
@@ -237,12 +228,12 @@ describe('PAT11: a restored server', () => {
 		return { desktop, phone };
 	}
 
-	test.each([['the README\'s new epoch', NEW_EPOCH, real], ['next < since', null, rewinding]] as const)('PAT11: after %s, every version is kept', async (_, sql, transport) => {
+	test.each([['the README\'s new epoch', NEW_EPOCH], ['next < since', null]] as const)('PAT11: after %s, every version is kept', async (_, sql) => {
 		expect(NEW_EPOCH).toContain('randomblob');
 		const { desktop, phone } = await restored(sql);
 		await write(phone, 'k.md', 'unsent edit');
 		await phone.local.moveToTrash('late.md'); // a delete that was never sent
-		await phone.pass(transport);
+		await phone.pass();
 		expect(phone.combineAsked.map((a) => a.question)).toEqual([{ here: 3, there: 4, relink: true }]);
 		// By now this device's uploads have moved the server past the other's cursor, so only a new epoch tells that one.
 		const both = sql === null ? [phone] : [phone, desktop];
@@ -333,7 +324,7 @@ describe('PAT16: the question', () => {
 		const before = { files: localFiles(phone), server: await serverFiles(), state: phone.saved() };
 		const methods = new Set<string>();
 		const pass = () => phone.passes.run();
-		phone.transport = (req) => (methods.add(req.method), rewinding(req));
+		phone.transport = (req) => (methods.add(req.method), real(req));
 		const unchanged = async () => {
 			expect(localFiles(phone)).toEqual(before.files);
 			expect(await serverFiles()).toEqual(before.server);
@@ -576,5 +567,210 @@ describe('a file deleted on another device', () => {
 		await phone.local.moveToTrash('n.md');
 		await phone.pass();
 		expect(await serverFiles()).toEqual({ 'k.md': 'k' });
+	});
+
+	const waitsFor = (d: Device) => [...(d.saved()?.deletedElsewhere ?? [])];
+
+	test('PAT12: nothing changes until an answer, and each answer does what it says, also on another device', async () => {
+		const desktop = await seed({ 'k.md': 'k', 'keep.md': 'x', 'del.md': 'x', 'later.md': 'x' }, ['keep.md', 'del.md', 'later.md']);
+		const mine = { 'k.md': 'k', 'keep.md': 'mine', 'del.md': 'mine too', 'later.md': 'mine as well' };
+		const phone = await device('phone', mine);
+		await phone.pass();
+		const methods: string[] = [];
+		const pass = () => phone.pass((req) => (methods.push(req.method), real(req)));
+		for (let i = 0; i < 3; i++) await pass(); // the dialog is open
+		expect(phone.elsewhereAsked.map((a) => a.paths)).toEqual([['keep.md', 'del.md', 'later.md']]);
+		await phone.elsewhereAsked[0]?.answer({ 'keep.md': 'keep', 'del.md': 'delete' });
+		expect(localFiles(phone)).toEqual(mine); // PI3: only a pass does the work
+		expect(await serverFiles()).toEqual({ 'k.md': 'k' });
+		expect(new Set(methods)).toEqual(new Set(['GET']));
+		expect(phone.passesAsked.count).toBe(1);
+
+		methods.length = 0;
+		await pass();
+		expect(methods.filter((m) => m !== 'GET')).toEqual(['PUT']); // PI6: no DELETE for a file without a base
+		expect(phone.local.trashed).toEqual(['del.md']);
+		expect(phone.store.state.recentDeletes.size).toBe(0);
+		expect(phone.asked).toEqual([]);
+		await expectSettled(phone, desktop);
+		expect(localFiles(phone)).toEqual({ 'k.md': 'k', 'keep.md': 'mine', 'later.md': 'mine as well' });
+		expect(localFiles(desktop)).toEqual({ 'k.md': 'k', 'keep.md': 'mine' });
+		expect(waitsFor(phone)).toEqual(['later.md']);
+
+		expect(phone.elsewhereAsked).toHaveLength(1); // "Decide later" isn't asked about in every pass
+		phone.deletedElsewhere.askAgain(); // "Sync now"
+		await pass();
+		expect(phone.elsewhereAsked[1]?.paths).toEqual(['later.md']);
+		await phone.elsewhereAsked[1]?.answer({}); // closed
+		expect(phone.passesAsked.count).toBe(1); // so a dialog nobody answers can't loop
+		await pass();
+		expect(phone.elsewhereAsked).toHaveLength(2);
+		await phone.restart(); // so does loading the plugin
+		await pass();
+		expect(phone.elsewhereAsked.map((a) => a.paths)).toEqual([['later.md']]);
+		expect(localFiles(phone)['later.md']).toBe('mine as well');
+	});
+
+	test.each(['edited', 'typed'])('PI1: "Delete here" leaves a file %s since it was shown, and asks again', async (how) => {
+		const { phone } = await waiting();
+		if (how === 'edited') await write(phone, 't.md', 'mine, later');
+		else phone.local.typing.set('t.md', 'mine, later');
+		await phone.elsewhereAsked[0]?.answer({ 't.md': 'delete' });
+		await phone.pass();
+		await phone.pass();
+		expect(localFiles(phone)).toEqual({ 'k.md': 'k', 't.md': 'mine, later' });
+		expect(phone.local.trashed).toEqual([]);
+		expect(await serverFiles()).toEqual({ 'k.md': 'k' });
+		expect(phone.elsewhereAsked).toHaveLength(2);
+		await phone.elsewhereAsked[1]?.answer({ 't.md': 'delete' }); // this version was shown
+		await phone.pass();
+		expect(phone.local.trashed).toEqual(['t.md']);
+		expect(waitsFor(phone)).toEqual([]);
+	});
+
+	test('"Keep and upload" sends the file as it is by then', async () => {
+		const { phone } = await waiting();
+		await write(phone, 't.md', 'mine, later');
+		await phone.elsewhereAsked[0]?.answer({ 't.md': 'keep' });
+		await phone.pass();
+		expect(await serverFiles()).toEqual({ 'k.md': 'k', 't.md': 'mine, later' });
+	});
+
+	test.each(['keep', 'delete'] as const)('PI1: "%s" lapses when the server has a file there again, and both versions stay', async (choice) => {
+		const { desktop, phone } = await waiting();
+		await phone.elsewhereAsked[0]?.answer({ 't.md': choice });
+		await write(desktop, 't.md', 'theirs');
+		await desktop.pass();
+		await phone.pass();
+		await expectSettled(phone, desktop);
+		expect(phone.local.trashed).toEqual([]);
+		for (const d of [phone, desktop]) expect(localFiles(d)).toEqual({ 'k.md': 'k', 't.md': 'theirs', [copyOf('t')]: 'mine' });
+	});
+
+	// The local file is untouched, so only its being off the list saves it, and the server's from a DELETE.
+	test('PI1: "Delete here" lapses when the server has the same content there again', async () => {
+		const { desktop, phone } = await waiting();
+		await phone.elsewhereAsked[0]?.answer({ 't.md': 'delete' });
+		await write(desktop, 't.md', 'mine');
+		await desktop.pass();
+		await phone.pass();
+		await expectSettled(phone, desktop);
+		expect(phone.local.trashed).toEqual([]);
+		expect(localFiles(phone)).toEqual({ 'k.md': 'k', 't.md': 'mine' });
+		expect(await serverFiles()).toEqual({ 'k.md': 'k', 't.md': 'mine' });
+	});
+
+	test('PI1: an answer does not reach a new note at a path that was gone', async () => {
+		const { phone } = await waiting();
+		await phone.local.moveToTrash('t.md');
+		await phone.pass();
+		await write(phone, 't.md', 'a new note');
+		await phone.elsewhereAsked[0]?.answer({ 't.md': 'delete' });
+		await phone.pass();
+		expect(localFiles(phone)).toEqual({ 'k.md': 'k', 't.md': 'a new note' });
+		expect(await serverFiles()).toEqual({ 'k.md': 'k', 't.md': 'a new note' });
+	});
+
+	const offline: Transport = () => Promise.reject(new Error('offline'));
+
+	test.each(['keep', 'delete'] as const)('"%s" waits while the server is unreachable, and a restart before the work asks again', async (choice) => {
+		const { phone } = await waiting();
+		await phone.elsewhereAsked[0]?.answer({ 't.md': choice });
+		await phone.pass(offline);
+		expect(localFiles(phone)['t.md']).toBe('mine');
+		await phone.restart();
+		await phone.pass();
+		expect(localFiles(phone)['t.md']).toBe('mine');
+		expect(await serverFiles()).toEqual({ 'k.md': 'k' });
+		expect(waitsFor(phone)).toEqual(['t.md']);
+		await phone.elsewhereAsked[0]?.answer({ 't.md': choice });
+		await phone.pass(offline);
+		await phone.pass(); // the answer still counts
+		expect(phone.local.files.has('t.md')).toBe(choice === 'keep');
+		expect(Object.keys(await serverFiles())).toEqual(choice === 'keep' ? ['k.md', 't.md'] : ['k.md']);
+		expect(phone.elsewhereAsked).toHaveLength(1);
+	});
+
+	// Killed: that pass never ends, so only what was saved before counts.
+	test.each(['the upload failed', 'killed after the upload', 'killed after the move to .trash'])('PI1: %s: finished after a restart, without a second question', async (how) => {
+		const { phone } = await waiting();
+		const never = () => new Promise<never>(() => undefined);
+		await phone.elsewhereAsked[0]?.answer({ 't.md': how.endsWith('.trash') ? 'delete' : 'keep' });
+		await new Promise<void>((stopped) => {
+			const trash = phone.local.moveToTrash.bind(phone.local);
+			phone.local.moveToTrash = async (p) => (await trash(p), stopped(), never());
+			void phone.pass(async (req) => {
+				if (!isPut(req)) return real(req);
+				if (how === 'the upload failed') return offline(req);
+				await real(req);
+				stopped();
+				return never();
+			}).then(() => stopped());
+		});
+		await phone.restart();
+		const methods: string[] = [];
+		await phone.pass((req) => (methods.push(req.method), real(req)));
+		await phone.pass();
+		const files: Files = how.endsWith('.trash') ? { 'k.md': 'k' } : { 'k.md': 'k', 't.md': 'mine' };
+		expect(localFiles(phone)).toEqual(files);
+		expect(await serverFiles()).toEqual(files);
+		expect(methods).not.toContain('DELETE');
+		expect(waitsFor(phone)).toEqual([]);
+		expect(phone.elsewhereAsked).toEqual([]);
+	});
+
+	test('a file that can\'t be moved to .trash is asked about again, and the other answers are carried out', async () => {
+		await seed({ 'k.md': 'k', 'a.md': 'x', 'b.md': 'x', 'c.md': 'x' }, ['a.md', 'b.md', 'c.md']);
+		const phone = await device('phone', { 'k.md': 'k', 'a.md': 'a', 'b.md': 'b', 'c.md': 'c' });
+		await phone.pass();
+		await phone.elsewhereAsked[0]?.answer({ 'a.md': 'delete', 'b.md': 'delete' });
+		const trash = phone.local.moveToTrash.bind(phone.local);
+		phone.local.moveToTrash = (p) => (p === 'a.md' ? Promise.reject(new Error('in use')) : trash(p));
+		await expect(phone.pass()).rejects.toThrow('in use');
+		await phone.pass();
+		expect(phone.local.trashed).toEqual(['b.md']);
+		expect(waitsFor(phone)).toEqual(['a.md', 'c.md']);
+		expect(phone.elsewhereAsked[1]?.paths).toEqual(['a.md', 'c.md']); // one dialog lists every waiting file
+
+		await write(phone, 'c.md', 'edited'); // left undecided before, answered now: it must be asked about again
+		await phone.elsewhereAsked[1]?.answer({ 'c.md': 'delete' });
+		await phone.pass();
+		expect(phone.elsewhereAsked).toHaveLength(3);
+		expect(localFiles(phone)['c.md']).toBe('edited');
+	});
+
+	test('PI6: a mass delete asked about at the same time gets its own answer', async () => {
+		const { phone } = await waiting();
+		await phone.local.moveToTrash('k.md'); // every synced file
+		await phone.pass();
+		expect([phone.asked.length, phone.elsewhereAsked.length]).toEqual([1, 1]);
+		await phone.elsewhereAsked[0]?.answer({ 't.md': 'keep' });
+		await phone.pass();
+		expect(await serverFiles()).toEqual({ 'k.md': 'k', 't.md': 'mine' });
+		await phone.asked[0]?.answer('delete');
+		await phone.pass();
+		expect(await serverFiles()).toEqual({ 't.md': 'mine' });
+	});
+
+	// The restored server either still has t.md, or also lists it as deleted.
+	test.each(['live', 'deleted'])('a restored server where the file is %s: the open dialog and the combine question don\'t block each other', async (there) => {
+		const desktop = await seed({ 'k.md': 'k', 't.md': 'old' });
+		if (there === 'live') syncd.backup();
+		await desktop.local.moveToTrash('t.md');
+		await desktop.pass();
+		if (there === 'deleted') syncd.backup();
+		const phone = await device('phone', { 'k.md': 'k', 't.md': 'mine' });
+		await phone.pass();
+		phone.agree = false;
+		await syncd.restore();
+		await phone.pass();
+		expect(phone.combineAsked).toHaveLength(2);
+		await phone.elsewhereAsked[0]?.answer({ 't.md': 'delete' });
+		await phone.pass();
+		expect(localFiles(phone)).toEqual({ 'k.md': 'k', 't.md': 'mine' }); // nothing changes until the user agrees (PAT16)
+		await phone.combineAsked[1]?.answer(true);
+		await phone.pass();
+		expect(localFiles(phone)).toEqual(there === 'live' ? { 'k.md': 'k', 't.md': 'old', [copyOf('t')]: 'mine' } : { 'k.md': 'k' });
+		expect(waitsFor(phone)).toEqual([]);
 	});
 });
