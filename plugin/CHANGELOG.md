@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.8.0](https://github.com/dannygoodacre/obsidian-syncd/compare/0.7.0...0.8.0) (2026-12-23)
+
+
+### Features
+
+* **plugin:** ask what to do with files deleted on another device ([#89](https://github.com/dannygoodacre/obsidian-syncd/issues/89)) ([43c250d](https://github.com/dannygoodacre/obsidian-syncd/commit/43c250da00d459168f84cd3ee7604189d427e9ae4963807a44e9d28f86564ba7))
+
 ## [0.7.0](https://github.com/dannygoodacre/obsidian-syncd/compare/0.6.0...0.7.0) (2026-12-23)
 
 
