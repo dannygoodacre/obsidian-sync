@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.2.1](https://github.com/dannygoodacre/obsidian-syncd/compare/server-v0.2.0...server-v0.2.1) (2026-12-23)
+
+
+### Bug Fixes
+
+* **server:** tell a device when its cursor is ahead of the server ([#86](https://github.com/dannygoodacre/obsidian-syncd/issues/86)) ([392a319](https://github.com/dannygoodacre/obsidian-syncd/commit/392a3197c0dd7615c023bc64f2e8c04239404fb4bcf73c57fd7b08a3d2f688c2))
+
 ## [0.2.0](https://github.com/dannygoodacre/obsidian-sync/compare/server-v0.1.0...server-v0.2.0) (2026-12-21)
 
 
