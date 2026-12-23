@@ -198,6 +198,8 @@ test('state round-trips through data.json beside the settings', async () => {
 	a.state.state.epoch = epoch;
 	a.state.state.cursor = 7;
 	a.state.state.linked = true;
+	a.state.state.combining = { downloaded: 1, uploaded: 2, copies: 3 };
+	a.state.state.deletedElsewhere.add('waiting.md');
 	a.state.state.files.set('__proto__', { hash: 'a'.repeat(64), mtime: 1.5, size: 3, movedTo: 'b/n.md' });
 	a.state.state.skipped.set('big.bin', { reason: 'too_large', mtime: 1.5, size: 9 });
 	a.state.state.skipped.set(nfc, { reason: 'unicode_collision' });
@@ -239,6 +241,16 @@ test('state saved by 0.5.0, with bare reasons in `skipped` and no recent deletes
 	expect(Object.fromEntries(s.state.state.skipped)).toEqual(Object.fromEntries(Object.entries(skipped).map(([p, reason]) => [p, { reason }])));
 });
 
+test('state saved by 0.6.0 loads without a reset, and as neither combining nor waiting', async () => {
+	const files = { 'n.md': { hash: 'a'.repeat(64), mtime: 1, size: 1 } };
+	const s = stores({ ...settings, sync: { epoch, cursor: 7, linked: true, files, skipped: {}, recentDeletes: { 'x.md': 5 } } });
+	await s.state.load();
+	expect(s.notices).toEqual([]);
+	expect(s.state.state).toEqual({
+		epoch, cursor: 7, linked: true, files: new Map(Object.entries(files)), skipped: new Map(), recentDeletes: new Map([['x.md', 5]]), deletedElsewhere: new Set(),
+	});
+});
+
 // A pass runs every minute, and data.json may be watched by backups or other sync tools.
 test('a flush with nothing new writes nothing, unless the last write failed', async () => {
 	const s = stores(settings);
@@ -273,6 +285,10 @@ test('a corrupt or wrongly shaped sync part falls back to an empty state with on
 		{ ...good, epoch: 'nope' },
 		{ ...good, cursor: -1 },
 		{ ...good, linked: 'yes' },
+		{ ...good, combining: true },
+		{ ...good, combining: { downloaded: 1, uploaded: -1, copies: 0 } },
+		{ ...good, deletedElsewhere: { 'n.md': true } },
+		{ ...good, deletedElsewhere: [7] },
 		{ ...good, files: [] },
 		{ ...good, files: { 'n.md': { hash: 'A'.repeat(64), mtime: 1, size: 1 } } },
 		{ ...good, files: { 'n.md': { hash: 'a'.repeat(64), mtime: '1', size: 1 } } },

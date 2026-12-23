@@ -1,13 +1,14 @@
 // The pull half of a sync pass: page through /v1/changes and apply each change to the vault.
 
-import { describeError, type ApiClient, type ApiError, type Change } from '../api';
+import { describeError, type ApiClient, type ApiError, type Change, type ChangesPage } from '../api';
 import { clearWay } from './clash';
 import { classify, type Classified } from './classify';
+import { COMBINE_WAITING, type Combine } from './combine';
 import { saveCopy } from './conflict';
 import { sha256Hex } from './hash';
 import type { NfcVault } from './nfc';
 import type { Problem } from './passes';
-import type { StateStore } from './state';
+import { startCombining, type StateStore } from './state';
 import type { FileStat, Vault } from './vault';
 
 export interface PullDeps {
@@ -17,6 +18,8 @@ export interface PullDeps {
 	notify: (message: string) => void; // one-off news, always shown
 	problem: Problem;
 	device: string; // names conflict copies
+	combine: Combine;
+	live?: ReadonlyMap<string, string>; // every live path on the server with its hash, while combining
 	limit?: number; // page size; the server's default when unset
 }
 
@@ -75,6 +78,7 @@ export async function download(
 	if (!stat) throw new Error(`${path} vanished after writing it`);
 	// Only now the download is complete and on disk does the base take its hash (PI5).
 	store.state.files.set(path, { hash, mtime: stat.mtime, size: stat.size });
+	if (store.state.combining) store.state.combining.downloaded++;
 	store.changed();
 	return copy === null ? 'applied' : { copy };
 }
@@ -102,8 +106,12 @@ async function apply(deps: PullDeps, change: Change, local: Classified | undefin
 		const edited = current !== base?.hash;
 		if (hash !== null) return download(deps, path, hash, now, edited);
 		// Until the first link ends, a file the server has deleted may be an old copy, not a new
-		// note, so it waits for the user (PAT12).
-		if (!base && !state.linked) return 'blocked';
+		// note, so it's left as it is and waits for the user (PAT12).
+		if (!base && !state.linked) {
+			state.deletedElsewhere.add(path);
+			store.changed();
+			return 'applied';
+		}
 		if (!edited) {
 			if (!sameStat(await statWithTyping(vault, path), now)) return 'blocked'; // edited while it was hashed (PI1)
 			await vault.moveToTrash(path); // unchanged: it's on the server (PI1)
@@ -119,15 +127,46 @@ async function apply(deps: PullDeps, change: Change, local: Classified | undefin
 
 // Why the pull stopped before a change: a remote change it can't apply must stay after the cursor,
 // since /v1/changes never lists it again once the cursor has passed it (PI2).
-function describeBlocked({ path, hash }: Change, { vault, store: { state } }: PullDeps): string {
+function describeBlocked({ path }: Change, { vault }: PullDeps): string {
 	// shortcut: a colliding path stops the pull, and so the push, until the user renames a file,
 	// upgrade to syncing the other paths if that's ever seen in practice.
 	if (vault.collisions.has(path)) return `Syncd: sync is waiting: ${path} changed on the server, and two local files share that name. Rename one of them.`;
-	// shortcut: the same for a file deleted elsewhere, upgrade when the first link can ask about it.
-	if (hash === null && !state.files.has(path) && !state.linked) {
-		return `Syncd: sync is waiting: ${path} was deleted on another device but exists here. Choosing what to do with it comes in a later version.`;
-	}
 	return `Syncd: sync stopped: ${path} was edited while it was syncing. The next sync picks it up.`;
+}
+
+// The rest of a listing from since=0 whose first page is given, as one page. null if it can't be had now.
+async function wholeListing(deps: PullDeps, first: ChangesPage): Promise<ChangesPage | null> {
+	const changes = [...first.changes];
+	let page = first;
+	while (page.more) {
+		const res = await deps.api.changes(page.next, deps.limit);
+		if (!res.ok) {
+			failed(deps, res.error);
+			return null;
+		}
+		// Restored while listing: the next pass starts over with the new history.
+		if (res.value.epoch !== first.epoch || res.value.next < page.next) return null;
+		page = res.value;
+		changes.push(...page.changes);
+	}
+	return { ...page, changes };
+}
+
+function liveFiles(changes: Change[]): Map<string, string> {
+	const live = new Map<string, string>();
+	for (const { path, hash } of changes) {
+		if (hash === null) live.delete(path); // also one listed twice, having changed between two pages
+		else live.set(path, hash);
+	}
+	return live;
+}
+
+// Whether to combine with this server history: only once the user agrees, unless either side is empty.
+async function mayCombine({ vault, store, problem, combine }: PullDeps, epoch: string, there: number): Promise<boolean> {
+	const here = (await vault.list()).length + [...vault.collisions.values()].flat().length;
+	if (here === 0 || there === 0 || combine.ask(epoch, { here, there, relink: store.state.epoch !== null })) return true;
+	problem(COMBINE_WAITING);
+	return false;
 }
 
 // One pull: true if it applied every change. Reports a problem when it stops early, except for a blob that's
@@ -137,25 +176,36 @@ export async function pull(deps: PullDeps): Promise<boolean> {
 	const state = store.state;
 	try {
 		const local = await classify(deps.vault, state, notify);
-		if (state.epoch === null && state.files.size > 0) {
-			problem('Syncd: the sync state has files but no server epoch. Sync is paused: reconciling it comes in a later version.');
-			return false;
-		}
-		let since = state.cursor; // 0 on first link: no saved epoch and an empty state
+		// Combining needs the whole listing each time: which copies other devices sent may be before the cursor.
+		const resuming = state.combining !== undefined && !state.linked;
+		let since = resuming ? 0 : state.cursor;
+		let starting = false;
 		for (;;) {
 			const res = await deps.api.changes(since, deps.limit);
 			if (!res.ok) {
 				failed(deps, res.error);
 				return false;
 			}
-			const page = res.value;
-			// A new epoch or a cursor past the end means the server was restored: the saved cursor
-			// and bases can't be trusted, so change nothing until reconciliation exists.
-			if ((state.epoch !== null && page.epoch !== state.epoch) || page.next < since) {
-				problem('Syncd: the server was restored from a backup. Sync is paused: reconciling with it comes in a later version.');
-				return false;
+			let page = res.value;
+			// No saved epoch is a first link. Another epoch, or a cursor past the end, means the server was
+			// restored or is another one. Either way the cursor and bases say nothing about it (PAT10, PAT11).
+			starting ||= page.epoch !== state.epoch || page.next < since;
+			if (starting && since > 0) {
+				since = 0;
+				continue;
 			}
-			state.epoch = page.epoch; // set before any base, so a mid-page save never has bases without it
+			if (starting || resuming) {
+				const all = await wholeListing(deps, page);
+				if (!all) return false;
+				const live = liveFiles(all.changes);
+				if (starting) {
+					if (!(await mayCombine(deps, all.epoch, live.size))) return false;
+					startCombining(state, all.epoch);
+					await store.flush(); // before any file changes, so a restart goes on without asking again
+				}
+				page = all;
+				deps = { ...deps, live };
+			}
 
 			let last: number | null = null; // the seq of the last change applied in this page
 			for (const change of page.changes) {

@@ -3,6 +3,7 @@
 import { describeError, type ApiClient, type ApiError, type WriteResult } from '../api';
 import { clashingWith } from './clash';
 import { classify, isRecent, sentRecently } from './classify';
+import { describeCombined } from './combine';
 import { sha256Hex } from './hash';
 import type { MassDelete } from './mass-delete';
 import { describeClash, download, failed, pull, type PullDeps } from './pull';
@@ -75,6 +76,7 @@ const upload: Step = async (deps, path) => {
 	}
 	store.state.files.set(path, { hash, mtime: stat.mtime, size: stat.size });
 	passOwnWrite(store.state, res.value);
+	if (store.state.combining) store.state.combining.uploaded++;
 	store.changed();
 	return null;
 };
@@ -184,6 +186,11 @@ async function push(deps: SyncDeps): Promise<boolean> {
 				return false; // the rest stay queued: their bases haven't changed (PI5)
 			}
 			problem(`Syncd: ${path} wasn't synced: ${describeError(error)}`);
+		}
+		const { combining, deletedElsewhere } = store.state;
+		if (combining) {
+			delete store.state.combining;
+			notify(describeCombined(combining, deletedElsewhere.size));
 		}
 		return true;
 	} finally {

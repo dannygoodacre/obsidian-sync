@@ -184,7 +184,16 @@ Don't use `sqlite3 .backup`: under steady writes it can restart indefinitely, an
 4. Start syncd: `sudo systemctl start syncd`.
 
 > [!WARNING]
-> Restoring moves the server's seq backwards, and anything written after the backup is gone from the server. For now, after a restore every device must reset its sync state and do a full sync. A device that doesn't will silently miss edits, because its cursor is ahead of the server's seq. Once the plugin supports the epoch, devices re-sync on their own.
+> Don't skip step 3. Without a new epoch, devices can't tell that the server was restored, and silently miss edits, because their cursor is ahead of the server's seq.
+
+Anything written after the backup is gone from the server, but not from your devices. At its next sync, each device sees the new epoch and asks before it combines its files with the server's. Nothing syncs on that device until you choose **Combine**; "Sync now" asks again if you closed the dialog. Then:
+
+- Files that only one side has are copied to the other.
+- Where the two differ, the server's version keeps the name, and the device's is saved beside it as a conflict copy.
+- Files you deleted after the backup come back, since the restored server still has them.
+- Files the restored server has recorded as deleted stay on the device but aren't synced. "Show sync status" lists them.
+
+This needs a plugin newer than 0.6.0. With 0.6.0 or older, sync pauses after a restore.
 
 ## How this is built
 
